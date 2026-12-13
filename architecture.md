@@ -1,6 +1,6 @@
 # PostEx Integration — how the app works
 
-**Current-state architecture (BUILD 2026-11-26.2).** This document describes the
+**Current-state architecture (BUILD 2026-12-14.1).** This document describes the
 code as it runs today. The earlier forward-looking draft ("target model",
 "migration plan", "decisions still open") described the build that is now
 delivered; it lives in git history at `680bb11^` if you need the rationale.
@@ -78,7 +78,7 @@ never touches imported history.
 
 | record | purpose |
 |---|---|
-| **PostEx Account** | token, base URL, `sync_window_days` (60), `withholding_percent` (4), `enable_sync`, `dry_run`, `enable_auto_booking`, auto-booking gates (`enable_risk_gate` + `auto_book_max_return_risk`, `enable_item_gate` + `auto_booking_items`), `webhook_secret`, `last_run_result` |
+| **PostEx Account** | token, base URL, `sync_window_days` (60), `withholding_percent` (4), `enable_sync`, `dry_run`, `enable_auto_booking`, auto-booking gates (`enable_risk_gate` + `auto_book_max_return_risk`, `enable_item_gate` + `auto_booking_items`), booking text options (`allow_open_parcel`), `webhook_secret`, `last_run_result` |
 | **PostEx Account Mapping** (child) | role → account / warehouse / cost centre. Roles: `Courier Finance`, `Debtors`, `Delivery Charges`, `Tax Withheld`, `Unsettled COD`, `Unaccounted`, `Stock Loss`, `In-Transit Warehouse`, `Stores Warehouse`, `Cost Center` |
 | **Sales Order `custom_postex_*`** | the whole state: `account`, `status`, `tracking`, `delivered_on`, `status_changed_on`, `last_attempt_on`, `settled_on`, `payout_checked_on`, `needs_attention`, failure counter, fee fields (`delivery_fee/tax`, `reversal_fee/tax`), and one link per document: `pickup_entry`, `delivery_note`, `sales_invoice`, `return_entry`, `return_charges_entry`, `payout_entry`, `charges_entry` |
 | **Sales Invoice `custom_postex_*`** | `account` (read-only), `tracking`, `status`, `settled_on`, `payout_entry`, `charges_entry` |
@@ -405,6 +405,16 @@ a `Skipped` row to `PostEx Booking Log`, and `risk_held` into the run counters.
 merchant's decision. The worklist for everything held is the report
 **PostEx Manual Booking Queue**.
 
+## 11B. What the booking sends as text
+
+`booking.build_payload` composes the two free-text fields from pure helpers in
+`order_text.py` (no frappe import, unit-tested):
+
+| field | value |
+|---|---|
+| `orderDetail` | item names, else `default_order_detail`, else "Order". With **Allow Parcel to Be Opened** (`allow_open_parcel`) ticked on the account, `", Allowed to open"` is appended once (case-insensitive, so an existing phrase is not repeated). |
+| `transactionNotes` | `Sales Order.custom_shopify_note`, the merchant's Shopify order note that the Shopify connector refreshes on every sync. Newlines are kept, the text is capped at 500 characters, and the key is omitted when empty. |
+
 ## 12. Deliberate limits
 
 * **Imported history is frozen.** Orders with `custom_shopify_state` are out of
@@ -426,7 +436,8 @@ merchant's decision. The worklist for everything held is the report
 | file | lines | job |
 |---|---|---|
 | `stock.py` | 1,226 | pickup / delivery / invoice / return / terminal documents |
-| `booking.py` | 871 | create, cancel, link a PostEx booking; `po_no` bridge |
+| `booking.py` | 924 | create, cancel, link a PostEx booking; `po_no` bridge |
+| `order_text.py` | 39 | `orderDetail` / parcel-note text (frappe-free, unit-tested) |
 | `sync.py` | 855 | feed pull, status mapping, cursors, run record |
 | `api.py` | 843 | whitelisted endpoints (buttons, manual actions, CSV upload) |
 | `settlement.py` | 660 | charges, withheld tax, payout, `payment_state` consumers |

@@ -43,6 +43,7 @@
   "column_break_booking",
   "default_order_detail",
   "default_weight",
+  "allow_open_parcel",
   "section_break_mapping",
   "mapping"
  ],
@@ -268,6 +269,13 @@
    "fieldname": "default_weight",
    "fieldtype": "Float",
    "label": "Default Weight (kg)"
+  },
+  {
+   "default": "0",
+   "description": "Append \"Allowed to open\" to every PostEx Order Detail, so the rider lets the customer inspect the parcel before paying. Off by default.",
+   "fieldname": "allow_open_parcel",
+   "fieldtype": "Check",
+   "label": "Allow Parcel to Be Opened"
   },
   {
    "fieldname": "section_break_mapping",

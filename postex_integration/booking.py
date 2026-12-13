@@ -28,6 +28,7 @@ from .config import account_for_document, config_for_document
 from .constants import POSTEX_COURIER
 from .exceptions import PostExAPIError, PostExConfigError
 from .gates import REVIEW_FIELD, auto_booking_blocker
+from .order_text import order_detail_text, parcel_note_text
 from .utils import dump_snippet, existing_invoice, log_error, map_status, norm
 
 try:
@@ -818,12 +819,27 @@ def build_payload(so, config) -> tuple[dict, str]:
 		"cityName": city,
 		"invoicePayment": round(flt(so.grand_total), 2),
 		"items": int(qty) if qty else 1,
-		"orderDetail": ", ".join(detail) or config.account.get("default_order_detail") or "Order",
+		"orderDetail": order_detail_text(
+			detail,
+			config.account.get("default_order_detail"),
+			bool(cint(config.account.get("allow_open_parcel"))),
+		),
 		"orderType": "Normal",
 		"pickupAddress": pickup_address,
 		"pickupCity": pickup_city,
 		"weight": flt(config.account.get("default_weight")) or 0.5,
 	}
+
+	# PostEx shows this as the parcel's "Notes". The Shopify connector mirrors
+	# the merchant's order note ("Call before delivery") into
+	# custom_shopify_note and refreshes it on every sync; that is the note the
+	# customer-facing instructions live in. Leave the key out entirely when
+	# there is nothing to say, so an order without a note sends exactly the
+	# payload it did before.
+	note_text = parcel_note_text(so.get("custom_shopify_note"))
+	if note_text:
+		payload["transactionNotes"] = note_text
+
 	return payload, str(reference)
 
 

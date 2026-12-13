@@ -63,6 +63,7 @@ No fixtures are shipped, so `bench migrate` never rewrites desk customisations.
 | `digest_recipients` | optional; daily digest email(s); empty = desk notification only |
 | `pickup_address`, `pickup_city` | booking payload |
 | `default_order_detail`, `default_weight` | booking fallbacks |
+| `allow_open_parcel` | off by default — append **"Allowed to open"** to the booking's Order Detail |
 
 A company can have **several** accounts, but then exactly one **must** be flagged `is_default`:
 flows that are not given an explicit account (auto booking, unassigned orders falling into
@@ -433,6 +434,18 @@ if it has several, the button asks which account to book on. Every attempt is re
 The built-in guard is that auto-booking only fires for a reference PostEx does *not* know,
 and the sync's feed is at most 15 minutes old — a booking made by the other system in that
 window could still be duplicated. One booking system at a time is the only complete answer.
+
+### 5.2 What goes on the parcel
+
+`booking.build_payload` sends the item names as PostEx's **Order Detail** and, when the
+Sales Order carries one, the Shopify order note (`Sales Order.custom_shopify_note`) as
+**Notes** (`transactionNotes`). That connector refreshes the note on every sync, so a
+"Call before delivery" typed after the order is placed still reaches the parcel. The note
+is normalised and capped at 500 characters; no note means no field is sent.
+
+Tick **Allow Parcel to Be Opened** on the PostEx Account to append **"Allowed to open"**
+to the Order Detail. It is off by default, and the phrase is not repeated if the item text
+or `default_order_detail` already contains it.
 
 ---
 
