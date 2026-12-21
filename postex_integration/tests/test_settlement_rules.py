@@ -13,12 +13,19 @@ No site data is needed: everything asserted here is pure arithmetic or parsing.
 """
 
 import csv
+import datetime
 import os
 import tempfile
 import unittest
 
 from postex_integration.settlement import charge_split, withholding_amount
-from postex_integration.settlement_log import apply_blocker, parse_log, payment_state
+from postex_integration.settlement_log import (
+	apply_blocker,
+	as_cutover_date,
+	parse_log,
+	payment_state,
+	row_before_cutover,
+)
 
 LOG_HEADER = [
 	"ORDER_REF_NUMBER",
@@ -195,6 +202,27 @@ class TestCutover(unittest.TestCase):
 			self.assertEqual([r["tracking"] for r in kept], ["222"])
 		finally:
 			os.unlink(path)
+
+	def test_a_frappe_date_field_cutover_is_compared_as_a_string(self):
+		# The settlement upload form passes `doc.from_date`, which Frappe hands
+		# back as a datetime.date; the parsed row dates are ISO strings. Mixing
+		# them raised TypeError: '<' not supported between 'str' and 'date'.
+		row = {"cpr_date": "2026-11-16", "delivered_on": ""}
+		for cutover in (
+			datetime.date(2026, 11, 1),
+			datetime.datetime(2026, 11, 1, 0, 0, 0),
+			"2026-11-01",
+		):
+			with self.subTest(cutover=cutover):
+				self.assertEqual(as_cutover_date(cutover), "2026-11-01")
+				self.assertFalse(row_before_cutover(row, cutover))
+				self.assertTrue(row_before_cutover({"cpr_date": "2026-09-01"}, cutover))
+
+	def test_a_row_without_a_date_is_before_any_cutover(self):
+		self.assertTrue(
+			row_before_cutover({"cpr_date": "", "delivered_on": ""}, datetime.date(2026, 11, 1))
+		)
+		self.assertFalse(row_before_cutover({"cpr_date": ""}, None))
 
 
 class TestPaymentState(unittest.TestCase):

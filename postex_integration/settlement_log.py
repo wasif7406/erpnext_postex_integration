@@ -118,6 +118,30 @@ def apply_blocker(from_date, allow_full_history):
 	)
 
 
+def as_cutover_date(value) -> str:
+	"""Normalise a cutover to an ISO date string.
+
+	A Frappe `Date` field comes back from the database/document as a
+	`datetime.date` (or `datetime.datetime`), while the CSV dates parsed by
+	`parse_log` are ISO strings. Comparing the two directly raises
+	``TypeError: '<' not supported between instances of 'str' and
+	'datetime.date'`` — normalise both sides before comparing.
+	"""
+	if not value:
+		return ""
+	if hasattr(value, "strftime"):
+		return value.strftime("%Y-%m-%d")
+	return str(value)[:10]
+
+
+def row_before_cutover(row, from_date) -> bool:
+	"""True when this log row predates the cutover (or has no date at all)."""
+	cutover = as_cutover_date(from_date)
+	if not cutover:
+		return False
+	return (row.get("cpr_date") or row.get("delivered_on") or "") < cutover
+
+
 def payment_legs(row) -> float:
 	"""Every payment leg PostEx recorded for this parcel.
 
@@ -215,11 +239,13 @@ def reconcile_account_locked(account: str, path: str, dry_run: bool = True, from
 def reconcile(account: str = None, path: str = None, dry_run: bool = True, from_date: str = None) -> dict:
 	"""Book every settled / returned row of one settlement log for one account.
 
-	`from_date` (ISO date) ignores rows whose CPR / delivery date is earlier.
-	Set it whenever the batch you are importing was already reconciled by a lump
-	journal entry: a historical export would otherwise book the courier cost of
-	every return a second time (the 25-10 lump covered all of it).
+	`from_date` (ISO date string, or a `date`/`datetime` from a Frappe Date
+	field) ignores rows whose CPR / delivery date is earlier. Set it whenever the
+	batch you are importing was already reconciled by a lump journal entry: a
+	historical export would otherwise book the courier cost of every return a
+	second time (the 25-10 lump covered all of it).
 	"""
+	cutover = as_cutover_date(from_date)
 	account_doc = get_account(account)
 	try:
 		config = AccountConfig(account_doc)
@@ -230,7 +256,7 @@ def reconcile(account: str = None, path: str = None, dry_run: bool = True, from_
 	result = {
 		"account": config.name,
 		"file": os.path.basename(path or ""),
-		"from_date": from_date or "",
+		"from_date": cutover,
 		"rows": len(rows),
 		"skipped_before_cutover": 0,
 		"settled": 0,
@@ -250,7 +276,7 @@ def reconcile(account: str = None, path: str = None, dry_run: bool = True, from_
 	for row in rows:
 		if row["status"] not in (DELIVERED, RETURNED):
 			continue
-		if from_date and (row["cpr_date"] or row["delivered_on"]) < from_date:
+		if row_before_cutover(row, cutover):
 			result["skipped_before_cutover"] += 1
 			continue
 
