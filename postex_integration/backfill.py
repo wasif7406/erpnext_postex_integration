@@ -23,7 +23,7 @@ import frappe
 
 from .config import accounts_for_company, get_account
 from .constants import POSTEX_COURIER
-from .utils import log_error
+from .utils import field_exists, log_error
 
 CHUNK = 500
 SAMPLE = 20
@@ -102,12 +102,18 @@ def _assign_for_account(account_doc, dry_run: bool) -> dict:
 	assigned = 0
 	for start in range(0, len(names), CHUNK):
 		chunk = names[start : start + CHUNK]
+		history = (
+			" and ifnull(custom_shopify_state, '') = ''"
+			if field_exists("Sales Order", "custom_shopify_state")
+			else ""
+		)
 		frappe.db.sql(
-			"""
+			f"""
 			update `tabSales Order`
 			set custom_postex_account = %s
 			where name in %s
 			  and (custom_postex_account is null or custom_postex_account = '')
+			  {history}
 			""",
 			(account_doc.name, tuple(chunk)),
 		)
@@ -128,13 +134,24 @@ def _where(company, mode) -> tuple[str, tuple]:
 	`with`    = submitted and already labelled.
 	`other_courier` = submitted and booked on a different courier.
 	`any`     = every submitted order of the company.
+
+	Historical imports (`custom_shopify_state` set) are frozen out of every
+	mode: the app must never label them or include them in assignment counts.
 	"""
+	history = (
+		" and ifnull(custom_shopify_state, '') = ''"
+		if field_exists("Sales Order", "custom_shopify_state")
+		else ""
+	)
 	if mode == "other_courier":
 		return (
-			"docstatus = 1 and company = %s and ifnull(custom_courier, '') not in ('', %s)",
+			"docstatus = 1 and company = %s and ifnull(custom_courier, '') not in ('', %s)"
+			+ history,
 			(company, POSTEX_COURIER),
 		)
 	clauses = ["docstatus = 1", "company = %s"]
+	if history:
+		clauses.append("ifnull(custom_shopify_state, '') = ''")
 	params = [company]
 	if mode == "with":
 		clauses.append("ifnull(custom_postex_account, '') != ''")

@@ -24,7 +24,7 @@ from frappe import _
 from frappe.utils import add_days, cint, flt, now_datetime, nowdate
 
 from .client import PostExClient
-from .config import account_for_document, config_for_document
+from .config import account_for_document, account_is_default, config_for_document
 from .constants import POSTEX_COURIER
 from .exceptions import PostExAPIError, PostExConfigError
 from .gates import REVIEW_FIELD, auto_booking_blocker
@@ -330,6 +330,10 @@ def _write_booking(so, account_doc, tracking, status):
 			"custom_postex_booking_doubt": 0,
 		},
 	)
+	# A successful booking (including one recovered after an ambiguous POST)
+	# answers the question a risk/product gate left on the order. Do not leave
+	# an old "held for review" reason on a parcel that is already booked.
+	clear_review(so.name)
 
 
 def clear_booking_doubt(sales_order, source="manual") -> dict:
@@ -723,13 +727,17 @@ def validate_account_change(doc, method=None):
 			)
 
 
-def booking_sweep(account=None, limit=50) -> dict:
-	"""Book submitted orders that fell through (switch was off when created).
+def _booking_sweep_conditions(account=None, has_shopify_state=False, include_unassigned=False):
+	"""SQL filters that keep a sweep inside its account and away from history.
 
-	The sweep is the only automatic retry path, so it must skip exactly the
-	orders a retry would be wrong for: an unconfirmed previous attempt and a
-	cancelled booking. Both filters are SQL: `LIMIT` runs in the database, and a
-	Python skip would let those rows occupy the sweep window on every run.
+	Without an account argument the sweep keeps its historical, company-wide
+	behaviour. A per-account sweep only sees orders already owned by it, and
+	only the company's resolved default account may claim unassigned orders.
+	Whether unassigned orders are included is decided by the caller from
+	`account_is_default`, never from list order. This is done in SQL before
+	`LIMIT`, so another account's orders can neither consume the window nor be
+	relabelled by this run. Doubtful (ambiguous) and cancelled bookings are
+	excluded before the limit as well, so recovery never retries them.
 	"""
 	conditions = [
 		"docstatus = 1",
@@ -737,17 +745,50 @@ def booking_sweep(account=None, limit=50) -> dict:
 		"ifnull(custom_postex_booking_doubt, 0) = 0",
 		"ifnull(custom_postex_booking_cancelled, 0) = 0",
 	]
-	if frappe.get_meta("Sales Order").has_field("custom_shopify_state"):
+	if has_shopify_state:
 		conditions.append("ifnull(custom_shopify_state, '') = ''")
 
+	params = {}
+	account = (account or "").strip()
+	if account:
+		conditions.append(
+			"company = (select company from `tabPostEx Account` where name = %(account)s)"
+		)
+		if include_unassigned:
+			conditions.append("ifnull(custom_postex_account, '') in ('', %(account)s)")
+		else:
+			conditions.append("ifnull(custom_postex_account, '') = %(account)s")
+		params["account"] = account
+	return conditions, params
+
+
+def booking_sweep(account=None, limit=50) -> dict:
+	"""Book submitted orders that fell through (switch was off when created).
+
+	The sweep is the only automatic retry path, so it must skip exactly the
+	orders a retry would be wrong for: an unconfirmed previous attempt and a
+	cancelled booking. Both filters are SQL: `LIMIT` runs in the database, and a
+	Python skip would let those rows occupy the sweep window on every run.
+	A per-account sweep is additionally restricted to that company: only the
+	company's resolved default account may claim unassigned orders, while a
+	non-default account sees only orders already assigned to it.
+	"""
+	conditions, params = _booking_sweep_conditions(
+		account=account,
+		has_shopify_state=frappe.get_meta("Sales Order").has_field("custom_shopify_state"),
+		# Only the company's resolved default account may claim unassigned
+		# orders; a non-default account only sees orders already assigned to it.
+		include_unassigned=bool(account) and account_is_default(account),
+	)
+	params["limit"] = int(limit)
 	orders = frappe.db.sql(
 		f"""
 		select name from `tabSales Order`
 		where {" and ".join(conditions)}
 		order by modified desc
-		limit %s
+		limit %(limit)s
 		""",
-		(int(limit),),
+		params,
 		as_dict=True,
 	)
 
@@ -755,6 +796,10 @@ def booking_sweep(account=None, limit=50) -> dict:
 	for row in orders:
 		name = row.get("name")
 		so = frappe.get_doc("Sales Order", name)
+		# The SQL excludes doubt, but a concurrent/in-flight attempt can set it
+		# after this row was selected. Never retry an unconfirmed booking.
+		if cint(so.get("custom_postex_booking_doubt")):
+			continue
 		try:
 			acc = account_for_document(so, account=account)
 		except PostExConfigError:

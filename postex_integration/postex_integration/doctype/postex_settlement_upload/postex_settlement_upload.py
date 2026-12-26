@@ -1,28 +1,36 @@
 import frappe
 from frappe.model.document import Document
 
+from postex_integration.upload_review import FINAL, INPUTS, review_key
+
 
 class PostExSettlementUpload(Document):
-	"""One settlement-log reconciliation. Check first, then apply.
-
-	The counters and the exceptions table are written by
-	`postex_integration.api.check_settlement_upload` / `..._apply_settlement_upload`;
-	nothing is computed here, so a saved record always shows the outcome of the
-	run it describes.
-	"""
+	"""Only the reconciliation service can advance the state or write evidence."""
 
 	def validate(self):
-		if self.from_date and self.account:
-			pass
-		if self.status == "Applied":
-			# A settled file is history: editing it would make the counters lie.
-			before = self.get_doc_before_save()
-			if before and before.status == "Applied":
-				for field in ("settlement_file", "account", "from_date"):
-					if before.get(field) != self.get(field):
-						frappe.throw(
-							frappe._(
-								"This upload has already been applied; its file and cutover "
-								"cannot change. Create a new upload instead."
-							)
-						)
+		before = self.get_doc_before_save()
+		if before and before.status in FINAL:
+			frappe.throw(frappe._('Applied uploads are immutable. Create a new upload.'))
+		if self.flags.get('postex_reconciling'):
+			return
+		if before and before.status == 'Applying':
+			frappe.throw(frappe._('Apply in progress. For an interrupted run, use Check again.'))
+		if not before or any(str(before.get(k) or '') != str(self.get(k) or '') for k in INPUTS):
+			self.status = 'Draft'
+			for key in ('checked_on', 'applied_on', 'check_digest', 'summary', 'outcome_summary', 'cpr_summary'):
+				self.set(key, None)
+			for key in ('zero_review', 'exceptions', 'booked'):
+				self.set(key, [])
+			for key in ('wallet_difference_count', 'rows', 'skipped_before_cutover', 'settled', 'already_paid', 'return_charges',
+			            'return_already_booked', 'nothing_due', 'unpaid', 'partial_count'):
+				self.set(key, 0)
+			return
+		for key in ('status', 'check_digest', 'checked_on', 'applied_on'):
+			self.set(key, before.get(key))
+		old = before.get('zero_review') or []
+		new = self.get('zero_review') or []
+		if [review_key(r) for r in new] != [review_key(r) for r in old]:
+			frappe.throw(frappe._('Review rows changed. Run Check again.'))
+		for row, previous in zip(new, old):
+			for field in ('fee', 'customer_name', 'invoice', 'fee_entry', 'notes'):
+				row.set(field, previous.get(field))

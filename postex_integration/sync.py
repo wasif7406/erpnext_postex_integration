@@ -224,15 +224,55 @@ def _blank_result(account_doc, limit, mode) -> dict:
 	}
 
 
+def _helper_problems(helpers) -> list:
+	"""Return ``(step, detail)`` for every helper error, including run-level ones.
+
+	Helpers deliberately catch their own exceptions so one failing step does not
+	abort the poll.  Those signals used to be ignored by the run status: an
+	invalid mapping, a raised pickup/delivery/backlog helper or a failed helper
+	still produced a green run.  Normal per-order successes are lists of names;
+	only errors/failed lists count here.
+	"""
+	if not isinstance(helpers, dict) or helpers.get("skipped"):
+		return []
+
+	problems = []
+	if helpers.get("error"):
+		problems.append(("helpers", str(helpers["error"])))
+	for flag, step in (
+		("pickup_error", "pickup"),
+		("delivery_error", "delivery"),
+		("backlog_error", "backlog"),
+	):
+		if helpers.get(flag):
+			problems.append((step, f"{step} helper raised an exception"))
+
+	for step in ("pickup", "delivery", "backlog"):
+		block = helpers.get(step)
+		if not isinstance(block, dict):
+			continue
+		if block.get("error"):
+			problems.append((step, str(block["error"])))
+		failed = block.get("failed") or []
+		if failed and not isinstance(failed, list):
+			problems.append((step, str(failed)))
+		elif isinstance(failed, list):
+			for item in failed:
+				problems.append((step, item))
+	return problems
+
+
 def _run_status(result) -> str:
-	helpers = result.get("run_helpers") or {}
-	helper_failures = sum(
-		len(block.get("failed") or []) for block in helpers.values() if isinstance(block, dict)
-	)
+	helper_problems = _helper_problems(result.get("run_helpers"))
 	failure_rows = len(result.get("failures") or [])
 	if result.get("errors") and not (result.get("status_set") or result.get("orders_seen")):
 		return "Failed"
-	if result.get("errors") or result.get("budget_exhausted") or helper_failures or failure_rows:
+	if (
+		result.get("errors")
+		or result.get("budget_exhausted")
+		or helper_problems
+		or failure_rows
+	):
 		return "Partial"
 	return "Success"
 
@@ -746,23 +786,18 @@ def _record_failure(result, sales_order, step, error, reference=None):
 def _collect_failures(result) -> list:
 	"""Order failures plus every helper failure, bounded by MAX_RUN_ROWS."""
 	rows = list(result.get("failures") or [])
-	helpers = result.get("run_helpers") or {}
-	for key, step in (("pickup", "pickup"), ("delivery", "delivery")):
-		block = helpers.get(key)
-		if not isinstance(block, dict):
-			continue
-		for item in block.get("failed") or []:
-			if isinstance(item, dict):
-				rows.append(
-					{
-						"sales_order": item.get("sales_order"),
-						"step": item.get("step") or step,
-						"reference": (item.get("reference") or "")[:140] or None,
-						"error": (item.get("error") or "")[:500] or None,
-					}
-				)
-			else:
-				rows.append({"sales_order": None, "step": step, "error": str(item)[:500]})
+	for step, item in _helper_problems(result.get("run_helpers")):
+		if isinstance(item, dict):
+			rows.append(
+				{
+					"sales_order": item.get("sales_order"),
+					"step": item.get("step") or step,
+					"reference": (item.get("reference") or "")[:140] or None,
+					"error": (item.get("error") or "")[:500] or None,
+				}
+			)
+		else:
+			rows.append({"sales_order": None, "step": step, "error": str(item)[:500]})
 	return rows[:MAX_RUN_ROWS]
 
 
@@ -813,6 +848,13 @@ def _write_run(run, result):
 				f"{k} {len(v)}" for k, v in block.items() if isinstance(v, list) and v
 			)
 			summary += f" | {label}" + (f": {counts}" if counts else "")
+	helper_problems = _helper_problems(helpers)
+	if helper_problems:
+		details = []
+		for step, item in helper_problems[:5]:
+			detail = item.get("error") if isinstance(item, dict) else item
+			details.append(f"{step}: {str(detail or item)[:160]}")
+		summary += " | helper errors: " + "; ".join(details)
 	summary += _backlog_note(helpers.get("backlog"))
 	if result.get("failures"):
 		summary += f" | failures {len(result['failures'])}"

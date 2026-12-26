@@ -398,6 +398,16 @@ puts the order back at the head of the cursor.
 
 ---
 
+### 4.3 Settlement upload (build 2026-12-26.1)
+
+After updating the app, migrate the site for the new child table and fields, rebuild assets and reload Desk. Recheck old drafts. Do not replay an Applied file to correct its historical summary.
+
+1. In **PostEx Settlement Upload**, select the account, attach the original CSV and set **Reconcile From** to the first uncovered payout date. Full history is unsafe if earlier lump postings exist. Optional: enter one `CPR, amount` per line in **Payouts and wallet comparison**. This compares the export with supplied statement credits, not live bank balances. Split payouts can be provisional; no balancing entries are created.
+2. **Check** saves a preview but posts nothing. Review exceptions and choose **Add** or **Skip** separately for every eligible zero-COD delivery. Skip leaves that parcel untouched. Add is for genuine free replacements, not prepaid sales. For missing orders open the row and select the customer, one stock item, quantity and warehouse. This creates a zero-value order and stock-updating invoice; verified existing orders get only the missing fee. No COD payment is created. Duplicate or ambiguous matches need manual resolution.
+3. **Apply** requires the checked file, settings and saved revision. Rechecking resets decisions. The old path-based API is preview-only. Successful parcels can commit separately: after an interruption run Check again, inspect existing entries, and review choices before retrying. Applied uploads are final, including those with exceptions; use a new check after resolving exceptions.
+
+Recovery of missed bookings is separately opt-in via site setting `postex_enable_booking_recovery=1`. Keep it off until historical unbooked orders and account assignments have been reviewed. It also requires an enabled, syncing, auto-booking account outside dry-run mode.
+
 ## 5. Auto booking
 
 Off by default. When on, a submitted Sales Order whose courier is blank or `PostEx`, that has

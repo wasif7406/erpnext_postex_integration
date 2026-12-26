@@ -257,6 +257,29 @@ def _pending_rows(so):
 	return rows
 
 
+def _net_line_amount(row):
+	"""The line's net amount, keeping a real zero distinct from a missing field.
+
+	`net_amount or amount` treated a legitimate zero net line (a free or fully
+	discounted item) as absent and fell back to the gross amount, re-billing it.
+	"""
+	net = row.get("net_amount")
+	if net is None or net == "":
+		net = row.get("amount")
+	return flt(net)
+
+
+def _line_net_rate(row):
+	"""Per-unit net rate for a line, based on that line's own quantity.
+
+	For the Sales Order item this is the **ordered** quantity, so a partial
+	delivery keeps the original unit rate instead of re-pricing the remaining
+	units at the full line amount. For a Delivery Note item it is the delivered
+	quantity, which is exactly what its invoice line needs.
+	"""
+	return net_rate(_net_line_amount(row), row.get("qty"))
+
+
 def _delivery_posting_date(so):
 	"""Posting date for the delivery note (and the invoice that bills it).
 
@@ -574,6 +597,7 @@ def _create_delivery_notes(config, result, limit):
 				}
 			)
 			for item, qty in _pending_rows(so):
+				rate = _line_net_rate(item)
 				dn.append(
 					"items",
 					{
@@ -585,8 +609,8 @@ def _create_delivery_notes(config, result, limit):
 						"stock_uom": item.stock_uom,
 						"conversion_factor": 1,
 						# net rate, so a discounted or zero-priced order keeps its amount
-						"rate": net_rate(item.get("net_amount") or item.amount, qty),
-						"price_list_rate": net_rate(item.get("net_amount") or item.amount, qty),
+						"rate": rate,
+						"price_list_rate": rate,
 						"warehouse": config.in_transit_warehouse,
 						"against_sales_order": so.name,
 						"so_detail": item.name,
@@ -694,8 +718,7 @@ def _create_invoices(config, result, limit):
 			income_by_so_item = {item.name: item.get("income_account") for item in so.items}
 			for dn_item in dn.items:
 				qty = flt(dn_item.qty)
-				amount = dn_item.get("net_amount") or dn_item.amount
-				rate = net_rate(amount, qty)
+				rate = _line_net_rate(dn_item)
 				si.append(
 					"items",
 					{
@@ -889,9 +912,9 @@ def _book_courier_cost(config, so, total, guard_field, bucket, label, step, resu
 	result[bucket].append(je.name)
 
 
-def _move_return_stock(config, so, result):
+def _move_return_stock(config, so, result, pending=None):
 	rows = []
-	for item, qty in _pending_rows(so):
+	for item, qty in (_pending_rows(so) if pending is None else pending):
 		rows.append(
 			{
 				"item_code": item.item_code,
@@ -987,9 +1010,23 @@ def _handle_terminal(config: AccountConfig, so, result):
 		invoice = _billed_invoice(so)
 		if invoice:
 			return _late_return(config, so, invoice, result)
-		# The stock leg is normally done by `_process_returns`; do it here when
-		# that helper has not run yet (e.g. more returns than one page).
-		_ensure_return_stock(config, so, result)
+		delivery_notes = _submitted_delivery_notes(so)
+		if delivery_notes:
+			# Validate shared/mismatched DNs and any existing return DN first.
+			# Pending is computed from the original DNs, not the SO's current
+			# delivered_qty (a return DN may have restored that and moving it
+			# again would double the stock return). Units still in transit go
+			# back by transfer; issued units must come back through return
+			# Delivery Notes so the original DN's stock and COGS are reversed
+			# too. No credit note is needed because no invoice exists.
+			pending = _delivery_note_transit_rows(so, delivery_notes)
+			if pending:
+				_ensure_return_stock(config, so, result, pending=pending)
+			_create_return_delivery_notes(config, so, None, delivery_notes, result)
+		else:
+			# The stock leg is normally done by `_process_returns`; do it here
+			# when that helper has not run yet (e.g. more returns than one page).
+			_ensure_return_stock(config, so, result)
 		_book_return_charges(config, so, result)
 		return _close_sales_order(so, "Returned", result)
 
@@ -1003,6 +1040,201 @@ def _handle_terminal(config: AccountConfig, so, result):
 	_ensure_return_stock(config, so, result)
 	_book_terminal_charges(config, so, result)
 	return _close_sales_order(so, status, result)
+
+
+def _submitted_delivery_notes(so):
+	"""Original submitted Delivery Notes that issued stock for this order.
+
+	Used when a parcel comes back after a Delivery Note was posted but before
+	any Sales Invoice was raised. The linked field is included even if its item
+	rows lost the Sales Order link; return Delivery Notes are excluded. Items
+	are validated before any reversal, so an unverifiable link is refused rather
+	than reversed against another order.
+	"""
+	rows = frappe.db.sql(
+		"""
+		select distinct dn.name
+		from `tabDelivery Note` dn
+		left join `tabDelivery Note Item` dni on dni.parent = dn.name
+		where dn.docstatus = 1
+		  and ifnull(dn.is_return, 0) = 0
+		  and (
+		    dni.against_sales_order = %(sales_order)s
+		    or dn.name = %(linked)s
+		  )
+		order by dn.name
+		""",
+		{"sales_order": so.name, "linked": so.get("custom_postex_delivery_note") or ""},
+		as_dict=True,
+	)
+	return {row.get("name") for row in rows if row.get("name")}
+
+
+def _delivery_note_items(delivery_note):
+	"""Item rows of one original Delivery Note, as stored in ERPNext."""
+	rows = frappe.db.sql(
+		"""
+		select item_code, qty, ifnull(against_sales_order, '') as against_sales_order,
+		       ifnull(so_detail, '') as so_detail
+		from `tabDelivery Note Item`
+		where parent = %(delivery_note)s
+		""",
+		{"delivery_note": delivery_note},
+		as_dict=True,
+	)
+	return list(rows or [])
+
+
+def _validate_delivery_note_items(so, delivery_note, rows):
+	"""Refuse a shared or mismatched DN: reversing it would return other stock.
+
+	`make_return_doc("Delivery Note", ...)` reverses the **whole** Delivery
+	Note, so every item must be proven to belong to this Sales Order. A DN with
+	an item for another order (or with no provable Sales Order link) goes to
+	manual review instead of a wholesale reversal.
+	"""
+	if not rows:
+		raise ValueError(
+			f"delivery note {delivery_note} has no items; cannot reverse it for {so.name}"
+		)
+	so_item_names = {item.name for item in so.items}
+	for row in rows:
+		against = (row.get("against_sales_order") or "").strip()
+		detail = (row.get("so_detail") or "").strip()
+		if against and against != so.name:
+			raise ValueError(
+				f"delivery note {delivery_note} includes items for {against}, not {so.name}; "
+				"refusing to reverse a shared or mismatched Delivery Note"
+			)
+		if detail and detail not in so_item_names:
+			raise ValueError(
+				f"delivery note {delivery_note} item {row.get('item_code')} is linked to "
+				f"Sales Order Item {detail}, not {so.name}; refusing to reverse a mismatched Delivery Note"
+			)
+		if not against and not detail:
+			raise ValueError(
+				f"delivery note {delivery_note} item {row.get('item_code')} has no Sales Order "
+				f"link; cannot prove it belongs to {so.name}"
+			)
+
+
+def _delivery_note_return_state(delivery_note, original_rows):
+	"""Validate and return the existing submitted return DN name, if complete.
+
+	Draft returns block closing (the reversal is not posted), and a partial
+	submitted return blocks closing too (closing would leave the rest of the
+	stock issue and COGS unreversed). A complete submitted return is safe to
+	reuse; the caller must not create a second one.
+	"""
+	returns = frappe.db.sql(
+		"""
+		select name, docstatus
+		from `tabDelivery Note`
+		where return_against = %(delivery_note)s
+		  and ifnull(is_return, 0) = 1
+		  and docstatus != 2
+		order by name
+		""",
+		{"delivery_note": delivery_note},
+		as_dict=True,
+	)
+	if not returns:
+		return None
+	drafts = [row.get("name") for row in returns if cint(row.get("docstatus")) != 1]
+	if drafts:
+		raise ValueError(
+			f"return Delivery Note {drafts[0]} against {delivery_note} is still a draft; "
+			"submit or delete it before the Sales Order can be closed"
+		)
+
+	returned_rows = frappe.db.sql(
+		"""
+		select rdi.item_code, sum(rdi.qty) as qty
+		from `tabDelivery Note Item` rdi
+		join `tabDelivery Note` rdn on rdn.name = rdi.parent
+		where rdn.return_against = %(delivery_note)s
+		  and ifnull(rdn.is_return, 0) = 1
+		  and rdn.docstatus = 1
+		group by rdi.item_code
+		""",
+		{"delivery_note": delivery_note},
+		as_dict=True,
+	)
+	returned = {}
+	for row in returned_rows or []:
+		code = row.get("item_code")
+		returned[code] = returned.get(code, 0.0) + abs(flt(row.get("qty")))
+	original = {}
+	for row in original_rows:
+		code = row.get("item_code")
+		original[code] = original.get(code, 0.0) + flt(row.get("qty"))
+
+	short = []
+	unexpected = []
+	excessive = []
+	for code, qty in original.items():
+		gave_back = returned.get(code, 0.0)
+		remaining = qty - gave_back
+		if remaining > 0.000001:
+			short.append(f"{code}: {round(remaining, 4)} remaining")
+		elif gave_back - qty > 0.000001:
+			excessive.append(f"{code}: {round(gave_back - qty, 4)} extra")
+	for code in returned:
+		if code not in original:
+			unexpected.append(str(code))
+	names = ", ".join(str(row.get("name")) for row in returns)
+	if short:
+		raise ValueError(
+			f"return Delivery Note {names} only partially reverses {delivery_note} "
+			f"({'; '.join(short)}); review manually instead of closing the Sales Order"
+		)
+	if unexpected or excessive:
+		details = []
+		if unexpected:
+			details.append(f"unexpected items {', '.join(unexpected)}")
+		if excessive:
+			details.append(f"over-returned {', '.join(excessive)}")
+		raise ValueError(
+			f"return Delivery Note {names} does not match {delivery_note} "
+			f"({'; '.join(details)}); review manually instead of closing the Sales Order"
+		)
+	return str(returns[0].get("name"))
+
+
+def _delivery_note_transit_rows(so, delivery_notes):
+	"""Validate DNs and return only the units still in transit for this order.
+
+	The ordered quantity minus the quantity issued by the **original** Delivery
+	Notes is the in-transit remainder. Existing return DNs can restore ERPNext's
+	Sales Order `delivered_qty`; using `_pending_rows(so)` here would then move
+	the already-returned units a second time out of the transit warehouse.
+	Return-state validation runs first, so a draft, partial or shared DN
+	blocks before any transfer.
+	"""
+	delivered_by_detail = {}
+	delivered_by_code = {}
+	for dn_name in sorted(delivery_notes):
+		rows = _delivery_note_items(dn_name)
+		_validate_delivery_note_items(so, dn_name, rows)
+		_delivery_note_return_state(dn_name, rows)
+		for row in rows:
+			qty = flt(row.get("qty"))
+			detail = (row.get("so_detail") or "").strip()
+			if detail:
+				delivered_by_detail[detail] = delivered_by_detail.get(detail, 0.0) + qty
+			else:
+				code = row.get("item_code")
+				delivered_by_code[code] = delivered_by_code.get(code, 0.0) + qty
+
+	pending = []
+	for item in so.items:
+		delivered = delivered_by_detail.get(item.name, 0.0) + delivered_by_code.get(
+			item.item_code, 0.0
+		)
+		qty = flt(item.qty) - delivered
+		if qty > 0:
+			pending.append((item, qty))
+	return pending
 
 
 def _billed_invoice(so):
@@ -1025,11 +1257,11 @@ def _billed_invoice(so):
 	return None
 
 
-def _ensure_return_stock(config: AccountConfig, so, result):
+def _ensure_return_stock(config: AccountConfig, so, result, pending=None):
 	"""Move the in-transit stock back to Stores, if it ever left."""
 	if so.get("custom_postex_return_entry") or not _pickup_submitted(so):
 		return
-	_move_return_stock(config, so, result)
+	_move_return_stock(config, so, result, pending=pending)
 
 
 def _book_terminal_charges(config: AccountConfig, so, result):
@@ -1193,21 +1425,31 @@ def _create_credit_note(config: AccountConfig, so, invoice, result):
 def _create_return_delivery_notes(config: AccountConfig, so, invoice, delivery_notes, result):
 	"""Bring the units back through a return Delivery Note.
 
-	The invoice was raised against a Delivery Note, so its stock already left the
-	transit warehouse; the only correct reversal is a return DN with
-	`update_stock = 1`, which also reverses the COGS the DN booked. ERPNext
-	refuses `update_stock` on a credit note for such an invoice, which is why the
-	credit note is made stock-neutral instead.
+	Used for an invoice raised against a Delivery Note and for a submitted DN
+	that never got an invoice. The stock already left the transit warehouse, so
+	the only correct reversal is a return DN with `update_stock = 1`, which also
+	reverses the COGS the DN booked. For an invoiced return ERPNext refuses
+	`update_stock` on the credit note, which is why that credit note is made
+	stock-neutral instead.
+
+	A shared/mismatched or draft/partial-reversal DN raises before creating
+	anything; the caller then cannot close the order on an incomplete reversal.
 	"""
 	from erpnext.controllers.sales_and_purchase_return import make_return_doc
 
 	for dn_name in sorted(delivery_notes):
-		existing = frappe.db.get_value(
-			"Delivery Note",
-			{"return_against": dn_name, "is_return": 1, "docstatus": ("!=", 2)},
-			"name",
-		)
+		original_rows = _delivery_note_items(dn_name)
+		_validate_delivery_note_items(so, dn_name, original_rows)
+		existing = _delivery_note_return_state(dn_name, original_rows)
 		if existing:
+			if not so.get("custom_postex_return_entry"):
+				frappe.db.set_value(
+					"Sales Order",
+					so.name,
+					"custom_postex_return_entry",
+					existing,
+					update_modified=False,
+				)
 			continue
 		dn = make_return_doc("Delivery Note", dn_name)
 		dn.update_stock = 1

@@ -82,17 +82,43 @@ def default_account(company: str) -> "frappe.Document":
 	)
 
 
+def account_is_default(account: str) -> bool:
+	"""True only when `account` is the company's unambiguously resolved default.
+
+	This deliberately uses `default_account` rather than checking `is_default`
+	alone: a company with exactly one enabled account treats that account as its
+	default even when the flag is not ticked. If the company has several enabled
+	accounts and no usable default, this returns False so a recovery sweep never
+	picks an arbitrary first account to own unassigned orders.
+	"""
+	try:
+		acc = get_account(account)
+		return default_account(acc.company).name == acc.name
+	except PostExConfigError:
+		return False
+
+
 def account_for_document(doc, account: str | None = None) -> "frappe.Document":
 	"""Resolve the account that owns this Sales Order / Sales Invoice.
 
-	Explicit document value wins, then the `account` argument, then the
-	company default. A document may never point at another company's account.
+	An account already written on the document is authoritative. An explicit
+	`account` argument may only fill in an unassigned document; asking for a
+	different account than the one recorded on it is refused instead of silently
+	relabelling the order and misattributing its settlement. With neither value,
+	use the company default. A document may never point at another company's
+	account.
 	"""
 	company = getattr(doc, "company", None)
 	if not company:
 		raise PostExConfigError(f"{doc.doctype} {doc.name} has no company.")
-	from_doc = getattr(doc, "custom_postex_account", None)
-	account = account or from_doc
+	from_doc = (getattr(doc, "custom_postex_account", None) or "").strip()
+	requested = (account or "").strip()
+	if from_doc and requested and requested != from_doc:
+		raise PostExConfigError(
+			f"{doc.doctype} {doc.name} is assigned to PostEx Account {from_doc}; "
+			f"refusing to use {requested}."
+		)
+	account = from_doc or requested
 	if account:
 		acc = get_account(account)
 		if acc.company != company:

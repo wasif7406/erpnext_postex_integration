@@ -9,7 +9,7 @@ same account.
 import html
 
 import frappe
-from frappe.utils import add_days, add_to_date, flt, get_datetime, now_datetime
+from frappe.utils import add_days, add_to_date, cint, flt, get_datetime, now_datetime
 
 
 def sync_all_accounts():
@@ -31,11 +31,25 @@ def late_return_sweep():
 
 
 def booking_sweep():
+	"""Recover missed automatic bookings only for explicitly enabled accounts.
+
+	Recovery is a separate opt-in at two levels: the site must set
+	`postex_enable_booking_recovery=1` (default off), and only accounts with
+	`enable_auto_booking=1` and dry-run off enter the sweep. A manual booking
+	button is unaffected.
+	"""
+	if not cint((getattr(frappe, "conf", {}) or {}).get("postex_enable_booking_recovery")):
+		return
+
 	from .booking import booking_sweep as sweep
 
 	for row in _enabled_accounts():
+		if not cint(row.get("enable_auto_booking")) or cint(row.get("dry_run")):
+			continue
 		try:
-			run_locked("sweep", row.name, sweep, account=row.name)
+			# run_locked passes the account name as the first positional argument;
+			# passing account= as well used to raise TypeError before any sweep ran.
+			run_locked("sweep", row.name, sweep)
 		except Exception:
 			frappe.log_error(
 				title="PostEx booking sweep failed",
@@ -299,7 +313,7 @@ def _enabled_accounts():
 	return frappe.get_all(
 		"PostEx Account",
 		filters={"enabled": 1, "enable_sync": 1},
-		fields=["name", "company", "enable_auto_booking"],
+		fields=["name", "company", "enable_auto_booking", "dry_run"],
 	)
 
 

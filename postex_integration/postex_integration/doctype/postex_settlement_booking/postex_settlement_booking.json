@@ -17,7 +17,7 @@
    "fieldtype": "Select",
    "in_list_view": 1,
    "label": "Kind",
-   "options": "\nSettlement charges\nPayment\nReturn cost",
+   "options": "\nSettlement charges\nPayment\nReturn cost\nReplacement\nReplacement fee",
    "reqd": 1
   },
   {

@@ -67,6 +67,13 @@ scheduler_events = {
 		"30 8 * * *": [
 			"postex_integration.tasks.daily_digest",
 		],
+		# Recovery for automatic booking only. The worker itself requires the
+		# site_config flag postex_enable_booking_recovery=1 (default off), plus
+		# enable_auto_booking=1 and dry_run=0 on the account. Existing automatic
+		# booking accounts do not opt in to recovery merely by being enabled.
+		"45 * * * *": [
+			"postex_integration.tasks.booking_sweep",
+		],
 	},
 	"daily": [
 		"postex_integration.tasks.prune_logs",

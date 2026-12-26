@@ -35,6 +35,8 @@ cannot drift apart:
   twice, which is how four settled invoices ended up showing a customer advance.
 """
 
+import uuid
+
 import frappe
 from frappe.utils import flt, now_datetime, nowdate
 
@@ -59,6 +61,43 @@ SETTLEMENT_CURSOR = "custom_postex_payout_checked_on"
 # Anything smaller is rounding noise: PostEx settles in whole rupees and the
 # connection fee/tax carry two decimals.
 CHARGE_EPSILON = 0.01
+
+
+class SettlementPostingError(RuntimeError):
+	"""Accounting for one order did not complete.
+
+	The caller must record this row as failed and must not count it as settled.
+	`failure_recorded` says that `settle_order` already bumped the order's
+	consecutive-failure counter, so a caller does not bump it a second time.
+	"""
+
+	def __init__(self, message, step="settlement"):
+		super().__init__(message)
+		self.step = step
+		self.failure_recorded = False
+
+
+def _failure_entry(result, sales_order, error):
+	"""Record a failed polling row in the run accumulator (once)."""
+	text = str(error or "settlement failed")[:300]
+	result.setdefault("failed", []).append(
+		{"sales_order": sales_order, "step": "settlement", "error": text}
+	)
+
+
+def _new_savepoint(label: str) -> str:
+	# claim_field() commits, so a second run of the same loop must never reuse a
+	# savepoint name from an earlier row: rolling back would undo a settled row.
+	return f"postex_{label}_{uuid.uuid4().hex[:12]}"
+
+
+def _rollback_savepoint(name: str) -> bool:
+	"""Roll back one posting attempt. False when the savepoint is already gone."""
+	try:
+		frappe.db.rollback(save_point=name)
+		return True
+	except Exception:
+		return False
 
 
 # ---------------------------------------------------------------------------
@@ -163,12 +202,13 @@ def reconcile_account(account: str, limit: int = MAX_PAYMENT_STATUS_CALLS) -> di
 		select name, customer, company, shopify_order_number, grand_total,
 		       custom_postex_tracking_number, custom_postex_sales_invoice,
 		       custom_postex_delivery_fee, custom_postex_delivery_tax,
-		       custom_postex_charges_entry
+		       custom_postex_charges_entry, custom_postex_payout_entry
 		from `tabSales Order`
 		where docstatus = 1
 		  and company = %(company)s
 		  and custom_postex_account = %(account)s
 		  and custom_postex_status = 'Delivered'
+		  and ifnull(grand_total, 0) > 0
 		  and ifnull(custom_postex_sales_invoice, '') != ''
 		  and ifnull(custom_postex_settled_on, '') = ''
 		  and ifnull(custom_postex_needs_attention, 0) = 0
@@ -205,29 +245,48 @@ def reconcile_account(account: str, limit: int = MAX_PAYMENT_STATUS_CALLS) -> di
 			)
 			bump_failures(order.name, "settlement", str(exc))
 			continue
-		# The call worked: "not settled yet" is a healthy answer, not a failure.
-		clear_failures(order.name)
+		# The API call worked: "not settled yet" is a healthy answer, not a
+		# failure, but it is not a successful posting either. Keep any earlier
+		# posting failure until a settlement actually finishes.
 		if not dist or not _is_true(dist.get("settle")):
 			continue
 
 		settled_on = today_or(dist.get("settlementDate"))
 		cpr = str(dist.get("cpr1") or dist.get("cprNumber_1") or "").strip()
-
-		invoice = frappe.get_doc("Sales Invoice", order.custom_postex_sales_invoice)
+		invoice_name = (order.custom_postex_sales_invoice or "").strip()
+		try:
+			invoice = frappe.get_doc("Sales Invoice", invoice_name)
+		except Exception as exc:
+			message = f"invoice {invoice_name or '(blank)'} not found or unreadable: {exc}"
+			bump_failures(order.name, "settlement", message)
+			_failure_entry(result, order.name, message)
+			continue
 		if invoice.docstatus != 1:
-			_mark_settled_on_order(order.name, settled_on)
-			clear_failures(order.name)
+			# A cancelled/draft invoice is not evidence of a payout. Marking the
+			# order settled here hid the missing invoice from every later run.
+			message = f"invoice {invoice_name} is not submitted (docstatus {invoice.docstatus})"
+			bump_failures(order.name, "settlement", message)
+			_failure_entry(result, order.name, message)
 			continue
 
-		settle_order(
-			config,
-			order,
-			invoice,
-			settled_on=settled_on,
-			cpr=cpr,
-			tracking=tracking,
-			result=result,
-		)
+		try:
+			settle_order(
+				config,
+				order,
+				invoice,
+				settled_on=settled_on,
+				cpr=cpr,
+				tracking=tracking,
+				result=result,
+			)
+			# Commit before counting it: a failed commit is not a settlement.
+			frappe.db.commit()
+		except Exception as exc:
+			if not getattr(exc, "failure_recorded", False):
+				bump_failures(order.name, "settlement", str(exc))
+			_failure_entry(result, order.name, exc)
+			continue
+		result["settled"] += 1
 
 	frappe.db.commit()
 	return result
@@ -236,6 +295,71 @@ def reconcile_account(account: str, limit: int = MAX_PAYMENT_STATUS_CALLS) -> di
 # ---------------------------------------------------------------------------
 # One order: charges + payout (shared by both settlement paths)
 # ---------------------------------------------------------------------------
+def _linked_payout_entry(order, invoice):
+	"""A submitted Payment Entry already linked from the order or invoice."""
+	entry = (invoice.get("custom_postex_payout_entry") if invoice else None) or (
+		order.get("custom_postex_payout_entry") if order else None
+	)
+	if not entry and order and order.get("name"):
+		entry = frappe.db.get_value(
+			"Sales Order", order.get("name"), "custom_postex_payout_entry"
+		)
+	if entry and _is_submitted("Payment Entry", entry):
+		return entry
+	return None
+
+
+def _verify_settled(order, invoice_name, settled_on, payment_entry=None):
+	"""Read back a settlement before any caller may call it successful."""
+	problems = []
+	date = str(settled_on or "")[:10]
+	try:
+		invoice = frappe.db.get_value(
+			"Sales Invoice",
+			invoice_name,
+			[
+				"docstatus",
+				"outstanding_amount",
+				"custom_courier_payment_status",
+				"custom_postex_settled_on",
+				"custom_postex_payout_entry",
+			],
+			as_dict=True,
+		)
+	except Exception as exc:
+		raise SettlementPostingError(
+			f"verification could not read invoice {invoice_name}: {exc}"
+		) from exc
+	if not invoice:
+		raise SettlementPostingError(f"verification could not find invoice {invoice_name}")
+	docstatus = invoice.get("docstatus")
+	outstanding = flt(invoice.get("outstanding_amount"))
+	if docstatus != 1:
+		problems.append(f"invoice docstatus is {docstatus}")
+	if outstanding > CHARGE_EPSILON:
+		problems.append(f"invoice outstanding is {outstanding:.2f}")
+	if (invoice.get("custom_courier_payment_status") or "") != PAYMENT_PAID:
+		problems.append("invoice is not marked paid")
+	if str(invoice.get("custom_postex_settled_on") or "")[:10] != date:
+		problems.append("invoice settlement date is missing or different")
+	if payment_entry:
+		if not _is_submitted("Payment Entry", payment_entry):
+			problems.append(f"payment entry {payment_entry} is not submitted")
+		if invoice.get("custom_postex_payout_entry") != payment_entry:
+			problems.append("invoice payout entry link is missing or different")
+	order_settled = frappe.db.get_value("Sales Order", order.name, "custom_postex_settled_on")
+	if str(order_settled or "")[:10] != date:
+		problems.append("order settlement date is missing or different")
+	if payment_entry:
+		order_payment = frappe.db.get_value(
+			"Sales Order", order.name, "custom_postex_payout_entry"
+		)
+		if order_payment != payment_entry:
+			problems.append("order payout entry link is missing or different")
+	if problems:
+		raise SettlementPostingError("verification failed: " + "; ".join(problems))
+
+
 def settle_order(
 	config: AccountConfig,
 	order,
@@ -253,50 +377,102 @@ def settle_order(
 	`fee`, `fee_tax` and `withholding` override the values derived from the
 	Sales Order / invoice; the settlement-log path passes the exact figures the
 	CPR deducted. `result` is the caller's accumulator (None for a one-off call).
+
+	Raises `SettlementPostingError` when either accounting half did not post.
+	The caller records the row as failed and must not increment `settled`; this
+	function does not append to `result["failed"]` or `result["settled"]`.
+	`settle_order` bumps the order's failure counter once before re-raising.
+	A retry is safe: a posted charge is detected from the ledger and only a
+	missing payout is created.
 	"""
 	result = result if result is not None else {}
 
-	invoice = _book_charges(
-		config,
-		order,
-		invoice,
-		settled_on,
-		tracking,
-		result,
-		fee=fee,
-		fee_tax=fee_tax,
-		withholding=withholding,
-	)
+	try:
+		invoice = _book_charges(
+			config,
+			order,
+			invoice,
+			settled_on,
+			tracking,
+			result,
+			fee=fee,
+			fee_tax=fee_tax,
+			withholding=withholding,
+		)
 
-	outstanding = flt(invoice.outstanding_amount)
-	if outstanding <= 0:
-		# Nothing left to receive: the receivable was already cleared elsewhere
-		# (historical import, manual JV). The money is settled, so say so — the
-		# old code left the invoice on "Not Paid" forever.
-		_mark_invoice_paid(order, invoice.name, settled_on)
-		_mark_settled_on_order(order.name, settled_on)
-		clear_failures(order.name)
-		result.setdefault("already_settled", []).append(order.name)
+		outstanding = flt(invoice.outstanding_amount)
+		existing_payment = _linked_payout_entry(order, invoice)
+		if outstanding <= 0:
+			# Nothing left to receive: the receivable may have been cleared by
+			# a payout entry whose post-claim stamping was interrupted. Repair
+			# the links atomically and retain that entry's reference.
+			savepoint = _new_savepoint("mark")
+			frappe.db.savepoint(savepoint)
+			try:
+				_mark_invoice_paid(order, invoice.name, settled_on, existing_payment)
+				_mark_settled_on_order(order.name, settled_on)
+				clear_failures(order.name)
+				_verify_settled(order, invoice.name, settled_on, existing_payment)
+			except Exception as exc:
+				rolled = _rollback_savepoint(savepoint)
+				note = "" if rolled else "; savepoint rollback failed"
+				if isinstance(exc, SettlementPostingError):
+					if note:
+						raise SettlementPostingError(f"{exc}{note}") from exc
+					raise
+				raise SettlementPostingError(
+					f"mark paid verification failed: {exc}{note}"
+				) from exc
+			result.setdefault("already_settled", []).append(order.name)
+			return invoice
+
+		if existing_payment:
+			# A submitted payout already exists. Creating another would pay the
+			# same invoice twice; leave the inconsistent outstanding for review.
+			raise SettlementPostingError(
+				f"payment entry {existing_payment} is already submitted for invoice "
+				f"{invoice.name} but outstanding is {outstanding:.2f}",
+				"payment",
+			)
+
+		group = {
+			"cpr": cpr,
+			"date": settled_on,
+			"customer": order.customer,
+			"company": config.company,
+			"account": config.name,
+			"refs": [
+				{
+					"reference_doctype": "Sales Invoice",
+					"reference_name": invoice.name,
+					"allocated_amount": outstanding,
+				}
+			],
+			"orders": [order.name],
+			"total": outstanding,
+		}
+		payment_entry = _create_payment(config, group, result)
+		_verify_settled(order, invoice.name, settled_on, payment_entry)
 		return invoice
-
-	group = {
-		"cpr": cpr,
-		"date": settled_on,
-		"customer": order.customer,
-		"company": config.company,
-		"account": config.name,
-		"refs": [
-			{
-				"reference_doctype": "Sales Invoice",
-				"reference_name": invoice.name,
-				"allocated_amount": outstanding,
-			}
-		],
-		"orders": [order.name],
-		"total": outstanding,
-	}
-	_create_payment(config, group, result)
-	return frappe.get_doc("Sales Invoice", invoice.name)
+	except Exception as exc:
+		message = str(exc) or exc.__class__.__name__
+		recorded = False
+		try:
+			bump_failures(order.name, "settlement", message)
+			recorded = True
+		except Exception as bump_exc:
+			log_error(
+				"PostEx settlement failure could not be recorded",
+				f"{order.name}: {message}\n{bump_exc}",
+				"Sales Order",
+				order.name,
+			)
+		if isinstance(exc, SettlementPostingError):
+			exc.failure_recorded = recorded
+			raise
+		wrapped = SettlementPostingError(message)
+		wrapped.failure_recorded = recorded
+		raise wrapped from exc
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +718,9 @@ def _book_charges(
 	PostEx withheld, and 4% of it would drift from the settlement log.
 	"""
 	existing = order.custom_postex_charges_entry
+	stale = None
 	if existing and not _is_submitted("Journal Entry", existing):
+		stale = existing
 		existing = None
 	# The invoice can carry the link while the order does not (a backfill, or an
 	# entry posted against the invoice only).
@@ -635,43 +813,62 @@ def _book_charges(
 			},
 		)
 
+	savepoint = _new_savepoint("charges")
+	frappe.db.savepoint(savepoint)
 	try:
 		je.insert(ignore_permissions=True)
 		je.submit()
 	except Exception as exc:
-		log_error(
-			"PostEx charges entry failed",
-			f"{order.name}: {exc}\n{frappe.get_traceback()}",
-			"Sales Invoice",
-			invoice.name,
-		)
-		result.setdefault("failed", []).append(
-			{"sales_order": order.name, "step": "settlement", "error": f"charges: {str(exc)[:280]}"}
-		)
-		bump_failures(order.name, "settlement", f"charges: {exc}")
-		return invoice
+		rolled = _rollback_savepoint(savepoint)
+		note = "" if rolled else "; savepoint rollback failed"
+		raise SettlementPostingError(f"charges: {exc}{note}", "charges") from exc
 
 	# Claim the order *conditionally*: a concurrent run may have booked its own
 	# charges entry while this one was submitting. `allow=existing` takes over a
 	# link left on a cancelled/draft entry by an interrupted run.
-	if not claim_field(
-		"Sales Order", order.name, "custom_postex_charges_entry", je.name, allow=existing
-	):
-		_cancel_quietly(je)
-		result.setdefault("failed", []).append(
-			f"{order.name}: duplicate charges entry prevented ({je.name})"
+	# claim_field() commits, so once it runs the savepoint above is released;
+	# the loss path cancels the submitted entry instead of rolling back.
+	try:
+		claimed = claim_field(
+			"Sales Order",
+			order.name,
+			"custom_postex_charges_entry",
+			je.name,
+			allow=existing or stale,
 		)
-		return frappe.get_doc("Sales Invoice", invoice.name)
+	except Exception as exc:
+		_rollback_savepoint(savepoint)  # safe no-op if claim_field committed
+		cleanup = ""
+		try:
+			if je.name and _is_submitted("Journal Entry", je.name) and not _cancel_quietly(je):
+				cleanup = f"; could not cancel {je.name} for retry"
+		except Exception as cancel_exc:
+			cleanup = f"; cleanup failed for {je.name}: {cancel_exc}"
+		raise SettlementPostingError(f"charges claim: {exc}{cleanup}", "charges") from exc
+	if not claimed:
+		if not _cancel_quietly(je):
+			raise SettlementPostingError(
+				f"duplicate charges entry prevented ({je.name}); could not cancel it",
+				"charges",
+			)
+		raise SettlementPostingError(
+			f"duplicate charges entry prevented ({je.name})", "charges"
+		)
 
-	frappe.db.set_value(
-		"Sales Invoice",
-		invoice.name,
-		{
-			"custom_postex_charges_entry": je.name,
-			"custom_postex_account": config.name,
-		},
-		update_modified=False,
-	)
+	try:
+		frappe.db.set_value(
+			"Sales Invoice",
+			invoice.name,
+			{
+				"custom_postex_charges_entry": je.name,
+				"custom_postex_account": config.name,
+			},
+			update_modified=False,
+		)
+	except Exception as exc:
+		# The submitted entry and SO link are committed by claim_field. The
+		# retry sees them in the ledger and adopts the invoice link.
+		raise SettlementPostingError(f"charges invoice link: {exc}", "charges") from exc
 	result.setdefault("charges_entries", []).append(je.name)
 
 	return frappe.get_doc("Sales Invoice", invoice.name)
@@ -682,7 +879,9 @@ def _book_charges(
 # ---------------------------------------------------------------------------
 def _create_payment(config: AccountConfig, group, result):
 	if not group["refs"]:
-		return
+		return None
+	savepoint = _new_savepoint("payment")
+	frappe.db.savepoint(savepoint)
 	try:
 		pe = frappe.get_doc(
 			{
@@ -706,56 +905,82 @@ def _create_payment(config: AccountConfig, group, result):
 		pe.insert(ignore_permissions=True)
 		pe.submit()
 	except Exception as exc:
-		log_error(
-			"PostEx payout entry failed",
-			f"{group['cpr']} / {group['customer']}: {exc}\n{frappe.get_traceback()}",
-		)
-		# A payment failure is group-wide (CPR/customer), not one order's fault,
-		# so it is recorded but does not quarantine the invoices.
-		result.setdefault("failed", []).append(
-			{
-				"sales_order": group["orders"][0] if group["orders"] else None,
-				"step": "settlement",
-				"error": f"payment {group['cpr']}/{group['customer']}: {str(exc)[:280]}",
-			}
-		)
-		return
+		rolled = _rollback_savepoint(savepoint)
+		note = "" if rolled else "; savepoint rollback failed"
+		raise SettlementPostingError(
+			f"payment {group['cpr']}/{group['customer']}: {exc}{note}", "payment"
+		) from exc
 
 	# Claim every order of the group. The claim is a conditional UPDATE, so a
 	# concurrent run that already paid one of them makes us the loser instead of
 	# silently overwriting its link (which is what duplicated payouts before).
+	# claim_field() commits each claim, so a later loss must cancel our submitted
+	# entry (and release only claims we made) rather than use the savepoint.
 	claimed = []
-	for sales_order in group["orders"]:
-		if not _claim_payout(sales_order, pe.name):
-			_drop_duplicate_payment(pe, claimed, group, result)
-			return
-		claimed.append(sales_order)
+	try:
+		for sales_order in group["orders"]:
+			if not _claim_payout(sales_order, pe.name):
+				cleanup = _drop_duplicate_payment(pe, claimed, group)
+				message = f"duplicate payment prevented {pe.name}"
+				if cleanup:
+					message += f"; {cleanup}"
+				raise SettlementPostingError(message, "payment")
+			claimed.append(sales_order)
+	except SettlementPostingError:
+		raise
+	except Exception as exc:
+		cleanup = _drop_duplicate_payment(pe, claimed, group)
+		note = f"; {cleanup}" if cleanup else ""
+		raise SettlementPostingError(
+			f"payment claim {group['cpr']}/{group['customer']}: {exc}{note}", "payment"
+		) from exc
 
-	for sales_order in claimed:
-		frappe.db.set_value(
-			"Sales Order",
-			sales_order,
-			{"custom_postex_settled_on": group["date"]},
-			update_modified=False,
-		)
-		clear_failures(sales_order)
-	for ref in group["refs"]:
-		frappe.db.set_value(
-			"Sales Invoice",
-			ref["reference_name"],
-			{
-				"custom_postex_payout_entry": pe.name,
-				"custom_postex_settled_on": group["date"],
-				"custom_courier_payment_status": PAYMENT_PAID,
-				"custom_courier_paid_on": group["date"],
-				"custom_postex_account": config.name,
-			},
-			update_modified=False,
-		)
+	stamp_savepoint = _new_savepoint("stamp")
+	frappe.db.savepoint(stamp_savepoint)
+	try:
+		for sales_order in claimed:
+			frappe.db.set_value(
+				"Sales Order",
+				sales_order,
+				{"custom_postex_settled_on": group["date"]},
+				update_modified=False,
+			)
+		for ref in group["refs"]:
+			frappe.db.set_value(
+				"Sales Invoice",
+				ref["reference_name"],
+				{
+					"custom_postex_payout_entry": pe.name,
+					"custom_postex_settled_on": group["date"],
+					"custom_courier_payment_status": PAYMENT_PAID,
+					"custom_courier_paid_on": group["date"],
+					"custom_postex_account": config.name,
+				},
+				update_modified=False,
+			)
+		for sales_order in claimed:
+			clear_failures(sales_order)
+	except Exception as exc:
+		# The payment and claims are already committed. Undo partial stamping:
+		# a retry sees the zero outstanding invoice and repairs its custom links
+		# without paying twice.
+		_rollback_savepoint(stamp_savepoint)
+		raise SettlementPostingError(
+			f"payment {group['cpr']}/{group['customer']} posted but stamping failed: {exc}",
+			"payment",
+		) from exc
+	try:
+		frappe.db.commit()
+	except Exception as exc:
+		raise SettlementPostingError(
+			f"payment {group['cpr']}/{group['customer']} posted but commit failed: {exc}",
+			"payment",
+		) from exc
 
+	# `settle_order` leaves the settled counter to its caller: CSV increments it
+	# after a successful return, polling only after its commit succeeds.
 	result.setdefault("payments", []).append(pe.name)
-	result["settled"] = result.get("settled", 0) + len(group["orders"])
-	frappe.db.commit()
+	return pe.name
 
 
 def _mark_invoice_paid(order, invoice_name, settled_on, payment_entry=None):
@@ -800,40 +1025,39 @@ def _claim_payout(sales_order: str, payment_entry: str) -> bool:
 	return False
 
 
-def _drop_duplicate_payment(pe, claimed, group, result):
-	"""Another run already paid part of this group: undo ours completely.
+def _drop_duplicate_payment(pe, claimed, group):
+	"""Another run already paid part of this group: undo our payment.
 
 	The payment entry is cancelled (which reverses its GL and its allocations)
 	and the orders we had claimed are released, so the next run settles them
-	again. A crash between the two steps is safe: the released link is the only
-	thing that matters, and a claim on a cancelled entry is taken over later.
+	again. A link to a cancelled entry is taken over by the next claim. Returns
+	a cleanup error for the caller to include in its raised exception.
 	"""
-	cancelled = _cancel_quietly(pe)
-	if cancelled and claimed:
-		frappe.db.sql(
-			"""
-			update `tabSales Order`
-			set custom_postex_payout_entry = null
-			where name in %s
-			  and custom_postex_payout_entry = %s
-			""",
-			(tuple(claimed), pe.name),
-		)
-	frappe.db.commit()
-	result.setdefault("failed", []).append(
-		{
-			"sales_order": group["orders"][0] if group["orders"] else None,
-			"step": "settlement",
-			"error": f"duplicate payment prevented {pe.name}",
-		}
-	)
+	if not _cancel_quietly(pe):
+		return f"could not cancel duplicate payment entry {pe.name}"
+	if claimed:
+		try:
+			frappe.db.sql(
+				"""
+				update `tabSales Order`
+				set custom_postex_payout_entry = null
+				where name in %s
+				  and custom_postex_payout_entry = %s
+				""",
+				(tuple(claimed), pe.name),
+			)
+			frappe.db.commit()
+		except Exception as exc:
+			return f"cancelled {pe.name} but could not release claims: {exc}"
+	return None
 
 
 def _mark_settled_on_order(sales_order, settled_on):
+	# No commit here: the caller commits only after the complete settlement is
+	# stamped, so an interrupted run cannot leave a half-applied repair behind.
 	frappe.db.set_value(
 		"Sales Order", sales_order, "custom_postex_settled_on", settled_on, update_modified=False
 	)
-	frappe.db.commit()
 
 
 def _stamp_checked(sales_order):

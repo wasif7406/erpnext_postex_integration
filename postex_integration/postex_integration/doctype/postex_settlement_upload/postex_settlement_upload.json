@@ -2,7 +2,7 @@
  "actions": [],
  "autoname": "format:PXSL-{YYYY}-{####}",
  "creation": "2026-11-26 10:00:00.000000",
- "description": "One PostEx Settlement Logs upload: check it (read-only) and then apply it, so settled invoices and return costs are booked from the courier's own file.",
+ "description": "One PostEx Settlement Logs upload: check it (read-only), review zero-COD rows, and then apply it so settled invoices and return costs are booked from the courier's own file.",
  "doctype": "DocType",
  "editable_grid": 1,
  "engine": "InnoDB",
@@ -15,19 +15,28 @@
   "allow_full_history",
   "section_status",
   "status",
-  "checked_on",
-  "applied_on",
   "summary",
+  "wallet_difference_count",
+  "check_digest",
+  "section_zero_review",
+  "zero_review",
+  "section_cpr",
+  "cpr_summary",
+  "wallet_credits",
   "section_result",
+  "outcome_summary",
   "rows",
   "skipped_before_cutover",
   "settled",
   "already_paid",
   "column_break_2",
   "return_charges",
+  "return_already_booked",
   "nothing_due",
   "unpaid",
   "partial_count",
+  "checked_on",
+  "applied_on",
   "section_exceptions",
   "exceptions",
   "section_booked",
@@ -62,7 +71,7 @@
    "fieldtype": "Column Break"
   },
   {
-   "description": "Ignore every row whose CPR / delivery date is earlier. Set this to the day after the last CPR already reconciled: an older batch has fees that a lump journal entry already covered and would be booked twice.",
+   "description": "First payout date not already covered by earlier entries.",
    "fieldname": "from_date",
    "fieldtype": "Date",
    "label": "Reconcile From"
@@ -70,7 +79,7 @@
   {
    "default": "0",
    "depends_on": "eval:!doc.from_date",
-   "description": "Only needed to replay an export whose history was already booked by hand. Without it an apply is refused when Reconcile From is empty.",
+   "description": "Only if no earlier lump entries cover this file. Applying all history may duplicate charges.",
    "fieldname": "allow_full_history",
    "fieldtype": "Check",
    "label": "Allow Full History"
@@ -78,7 +87,7 @@
   {
    "fieldname": "section_status",
    "fieldtype": "Section Break",
-   "label": "Result"
+   "label": "Summary"
   },
   {
    "default": "Draft",
@@ -87,8 +96,9 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Status",
-   "options": "Draft\nChecked\nApplied\nFailed",
-   "read_only": 1
+   "options": "Draft\nChecked\nApplying\nApplied\nApplied with Exceptions\nFailed",
+   "read_only": 1,
+   "hidden": 1
   },
   {
    "fieldname": "checked_on",
@@ -103,15 +113,60 @@
    "read_only": 1
   },
   {
-   "fieldname": "summary",
-   "fieldtype": "Small Text",
-   "label": "Summary",
+   "fieldname": "check_digest",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Check Digest",
    "read_only": 1
   },
   {
+   "fieldname": "section_zero_review",
+   "fieldtype": "Section Break",
+   "label": "Zero-COD review"
+  },
+  {
+   "description": "Choose Add or Skip per parcel. Open the row to select replacement details for a missing order. Existing orders: fee only.",
+   "fieldname": "zero_review",
+   "fieldtype": "Table",
+   "label": "Zero-COD Review",
+   "options": "PostEx Zero COD Review"
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "section_cpr",
+   "fieldtype": "Section Break",
+   "label": "Payouts and wallet comparison"
+  },
+  {
+   "fieldname": "cpr_summary",
+   "fieldtype": "Long Text",
+   "label": "CPR Summary",
+   "read_only": 1
+  },
+  {
+   "description": "One statement credit per line: CPR number, amount (no thousands separators). Recheck to compare.",
+   "fieldname": "wallet_credits",
+   "fieldtype": "Long Text",
+   "label": "Wallet credits (optional)"
+  },
+  {
+   "collapsible": 1,
    "fieldname": "section_result",
    "fieldtype": "Section Break",
-   "label": "Counters"
+   "label": "Row counts and audit details"
+  },
+  {
+   "fieldname": "summary",
+   "fieldtype": "Small Text",
+   "label": "Summary",
+   "read_only": 1,
+   "hide_label": 1
+  },
+  {
+   "fieldname": "outcome_summary",
+   "fieldtype": "Long Text",
+   "label": "Outcome Summary",
+   "read_only": 1
   },
   {
    "fieldname": "rows",
@@ -148,9 +203,15 @@
    "read_only": 1
   },
   {
+   "fieldname": "return_already_booked",
+   "fieldtype": "Int",
+   "label": "Return Costs Already Booked",
+   "read_only": 1
+  },
+  {
    "fieldname": "nothing_due",
    "fieldtype": "Int",
-   "label": "Nothing Due (COD 0)",
+   "label": "Zero-COD deliveries",
    "read_only": 1
   },
   {
@@ -166,6 +227,7 @@
    "read_only": 1
   },
   {
+   "collapsible": 1,
    "fieldname": "section_exceptions",
    "fieldtype": "Section Break",
    "label": "Needs Attention"
@@ -178,6 +240,7 @@
    "read_only": 1
   },
   {
+   "collapsible": 1,
    "fieldname": "section_booked",
    "fieldtype": "Section Break",
    "label": "Documents Created"
@@ -188,11 +251,18 @@
    "label": "Booked",
    "options": "PostEx Settlement Booking",
    "read_only": 1
+  },
+  {
+   "fieldname": "wallet_difference_count",
+   "fieldtype": "Int",
+   "hidden": 1,
+   "label": "Wallet differences",
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-26 10:00:00.000000",
+ "modified": "2026-12-26 09:54:55.000000",
  "modified_by": "Administrator",
  "module": "PostEx Integration",
  "name": "PostEx Settlement Upload",

@@ -89,6 +89,19 @@ def receive(account=None, secret=None):
 
 
 # ---------------------------------------------------------------------------
+def _has_history_field() -> bool:
+	return field_exists("Sales Order", "custom_shopify_state")
+
+
+def _is_historical(order_name) -> bool:
+	"""Historical imports are read-only history, never webhook claim targets."""
+	if not _has_history_field():
+		return False
+	return bool(
+		str(frappe.db.get_value("Sales Order", order_name, "custom_shopify_state") or "").strip()
+	)
+
+
 def _apply(account_doc, tracking, mapped):
 	"""Apply one webhook payload to the matching Sales Order.
 
@@ -110,17 +123,24 @@ def _apply(account_doc, tracking, mapped):
 		{"custom_postex_account": account_doc.name, "custom_postex_tracking_number": tracking},
 		"name",
 	)
+	if order and _is_historical(order):
+		return order, "ignored: historical import (frozen)"
+
 	if not order:
-		order = frappe.db.get_value(
-			"Sales Order",
-			{
-				"company": account_doc.company,
-				"custom_postex_tracking_number": tracking,
-				"custom_postex_account": ("is", "not set"),
-			},
-			"name",
-		)
+		# Historical rows are frozen even when they have no account yet.  The
+		# filter keeps this lookup from selecting them; _is_historical is still
+		# checked before the claim to close the race between lookup and write.
+		filters = {
+			"company": account_doc.company,
+			"custom_postex_tracking_number": tracking,
+			"custom_postex_account": ("is", "not set"),
+		}
+		if _has_history_field():
+			filters["custom_shopify_state"] = ("is", "not set")
+		order = frappe.db.get_value("Sales Order", filters, "name")
 		if order:
+			if _is_historical(order):
+				return order, "ignored: historical import (frozen)"
 			frappe.db.set_value("Sales Order", order, "custom_postex_account", account_doc.name)
 
 	if not order:
@@ -131,6 +151,8 @@ def _apply(account_doc, tracking, mapped):
 			as_dict=True,
 		)
 		if owner:
+			if _is_historical(owner.name):
+				return owner.name, "ignored: historical import (frozen)"
 			return owner.name, (
 				f"tracking {tracking} belongs to account {owner.custom_postex_account}, "
 				f"not {account_doc.name}"

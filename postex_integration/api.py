@@ -354,7 +354,7 @@ def reconcile_payouts(account=None, company=None):
 
 @frappe.whitelist()
 def reconcile_settlement_log(path, account=None, company=None, dry_run=1, from_date=None):
-	"""Book settlements from a PostEx Settlement Logs CSV export.
+	"""Preview a PostEx Settlement Logs CSV export. Use a checked Desk upload to apply.
 
 	This is the authoritative reconciliation: the `payment-status` API can keep
 	reporting `settle: false` for an order a CPR has already paid, and it does not
@@ -370,6 +370,8 @@ def reconcile_settlement_log(path, account=None, company=None, dry_run=1, from_d
 	historical export from booking the courier cost of each return twice.
 	"""
 	frappe.only_for(WRITE_ROLES)
+	if not cint(dry_run):
+		frappe.throw(_("Use PostEx Settlement Upload → Check → Apply to post this file."))
 	accounts = _resolve_accounts(account, company)
 	if not accounts:
 		frappe.throw(_("No enabled PostEx Account found for the given company/account."))
@@ -384,7 +386,6 @@ def reconcile_settlement_log(path, account=None, company=None, dry_run=1, from_d
 # ---------------------------------------------------------------------------
 # Settlement log upload
 # ---------------------------------------------------------------------------
-SETTLEMENT_EXCEPTION_LIMIT = 500
 
 
 def settlement_file_path(doc) -> str:
@@ -418,82 +419,21 @@ def check_settlement_upload(name):
 
 
 @frappe.whitelist()
-def apply_settlement_upload(name):
-	"""Book the settlements and return costs the file proves."""
-	return _run_settlement_upload(name, dry_run=False)
+def apply_settlement_upload(name, modified=None):
+	"""Book only the reviewed version, not another user's subsequent edits."""
+	return _run_settlement_upload(name, dry_run=False, modified=modified)
 
 
-def _run_settlement_upload(name, dry_run=True):
+def _run_settlement_upload(name, dry_run=True, modified=None):
+	from .upload_service import run
+
 	frappe.only_for(WRITE_ROLES)
 	doc = frappe.get_doc("PostEx Settlement Upload", name)
-	if doc.status == "Applied":
-		frappe.throw(
-			_("Upload {0} has already been applied. Create a new one for a later export.").format(
-				doc.name
-			)
-		)
-	if not dry_run:
-		blocker = settlement_log.apply_blocker(doc.from_date, doc.allow_full_history)
-		if blocker:
-			frappe.throw(_(blocker))
-
-	result = settlement_log.reconcile(
-		doc.account, settlement_file_path(doc), dry_run=dry_run, from_date=doc.from_date
-	)
-	if not isinstance(result, dict) or result.get("skipped"):
-		frappe.throw(_("Could not read the file: {0}").format((result or {}).get("skipped")))
-
-	doc.rows = result.get("rows", 0)
-	doc.skipped_before_cutover = result.get("skipped_before_cutover", 0)
-	doc.settled = result.get("settled", 0)
-	doc.already_paid = result.get("already_paid", 0)
-	doc.return_charges = result.get("return_charges", 0)
-	doc.nothing_due = result.get("nothing_due", 0)
-	doc.unpaid = result.get("unpaid", 0)
-	doc.partial_count = len(result.get("partial") or [])
-
-	doc.set("exceptions", [])
-	for row in _settlement_exceptions(result):
-		doc.append("exceptions", row)
-
-	if not dry_run:
-		doc.set("booked", [])
-		for je in (result.get("charges_entries") or [])[:SETTLEMENT_EXCEPTION_LIMIT]:
-			doc.append(
-				"booked", {"kind": "Settlement charges", "document_type": "Journal Entry", "document_name": je}
-			)
-		for pe in (result.get("payments") or [])[:SETTLEMENT_EXCEPTION_LIMIT]:
-			doc.append(
-				"booked", {"kind": "Payment", "document_type": "Payment Entry", "document_name": pe}
-			)
-		for je in (result.get("return_costs") or [])[:SETTLEMENT_EXCEPTION_LIMIT]:
-			doc.append(
-				"booked", {"kind": "Return cost", "document_type": "Journal Entry", "document_name": je}
-			)
-
-	doc.status = "Checked" if dry_run else "Applied"
-	if dry_run:
-		doc.checked_on = now_datetime()
-	else:
-		doc.applied_on = now_datetime()
-	doc.summary = (
-		f"{doc.rows} rows · skipped before cutover {doc.skipped_before_cutover} · "
-		f"settled {doc.settled} · already paid {doc.already_paid} · "
-		f"return costs {doc.return_charges} · partial {doc.partial_count} · "
-		f"nothing due {doc.nothing_due} · exceptions {len(doc.exceptions)}"
-	)[:900]
-	doc.flags.ignore_permissions = True
-	doc.save(ignore_permissions=True)
-	frappe.db.commit()
-
-	return {
-		"name": doc.name,
-		"status": doc.status,
-		"dry_run": bool(dry_run),
-		"summary": doc.summary,
-		"exceptions": len(doc.exceptions),
-		"booked": len(doc.get("booked") or []),
-	}
+	doc.check_permission("write")
+	result = run_locked("settle", doc.account, run, name=name, dry_run=dry_run, modified=modified)
+	if result.get("skipped"):
+		frappe.throw(_("Settlement is already running for this account. Try again after it finishes."))
+	return result
 
 
 def _settlement_exceptions(result) -> list:
@@ -536,18 +476,25 @@ def _settlement_exceptions(result) -> list:
 				"detail": f"also used by {row.get('also_used_by')}",
 			}
 		)
+	for key, label in (("duplicate_rows", "Duplicate Tracking"), ("ambiguous_matches", "Ambiguous Match"),
+	                   ("invoice_not_submitted", "No Invoice"), ("unsupported_status", "Other Status")):
+		for row in result.get(key) or []:
+			detail = row.get("reason") or row.get("status") or f"Invoice {row.get('invoice')} not submitted"
+			out.append({"result": label, "tracking": row.get("tracking"),
+			            "order_ref": row.get("ref") or row.get("sales_order"), "detail": detail})
 	for row in result.get("failed") or []:
 		if isinstance(row, dict):
 			out.append(
 				{
 					"result": "Failed",
-					"order_ref": row.get("sales_order"),
+					"order_ref": row.get("sales_order") or row.get("ref"),
+					"tracking": row.get("tracking"),
 					"detail": str(row.get("error"))[:500],
 				}
 			)
 		else:
 			out.append({"result": "Failed", "detail": str(row)[:500]})
-	return out[:SETTLEMENT_EXCEPTION_LIMIT]
+	return out
 
 
 @frappe.whitelist()
