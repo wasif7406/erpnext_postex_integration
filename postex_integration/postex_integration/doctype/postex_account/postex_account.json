@@ -21,6 +21,21 @@
   "auto_booking_items",
   "enable_auto_cancel",
   "dry_run",
+  "section_break_history",
+  "historical_status",
+  "historical_baseline_method",
+  "historical_file",
+  "historical_cutoff",
+  "historical_journal_entry",
+  "historical_acknowledge_unresolved",
+  "historical_summary",
+  "column_break_history",
+  "historical_parcel_count",
+  "historical_amount",
+  "historical_previewed_on",
+  "historical_confirmed_on",
+  "historical_confirmed_by",
+  "historical_digest",
   "section_break_api",
   "base_url",
   "api_token",
@@ -287,11 +302,113 @@
    "fieldtype": "Table",
    "label": "Mapping",
    "options": "PostEx Account Mapping"
+  },
+  {
+   "fieldname": "section_break_history",
+   "fieldtype": "Section Break",
+   "label": "Historical Coverage",
+   "description": "One-time reviewed baseline for parcels settled before this connector managed settlement records. Confirmed baselines are immutable."
+  },
+  {
+   "fieldname": "historical_status",
+   "fieldtype": "Select",
+   "default": "Not Set",
+   "label": "Baseline Status",
+   "options": "Not Set\nPreviewed\nConfirmed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "historical_baseline_method",
+   "fieldtype": "Select",
+   "default": "Matched Journal Entry",
+   "label": "Baseline Method",
+   "options": "Matched Journal Entry\nNo prior history\nUnresolved cutoff",
+   "reqd": 1,
+   "description": "Matched Journal Entry binds the export to one submitted lump entry. No prior history is for a genuinely new account. Unresolved cutoff leaves old returns blocked."
+  },
+  {
+   "fieldname": "historical_file",
+   "fieldtype": "Attach",
+   "label": "Historical Settlement Export",
+   "depends_on": "eval:doc.historical_baseline_method == 'Matched Journal Entry'",
+   "description": "Original Settlement Logs CSV containing the old returned parcels. It is read for preview and never posted."
+  },
+  {
+   "fieldname": "historical_cutoff",
+   "fieldtype": "Date",
+   "label": "Covered Through",
+   "reqd": 1,
+   "description": "Last date included in the historical baseline. Returns after this date reconcile normally."
+  },
+  {
+   "fieldname": "historical_journal_entry",
+   "fieldtype": "Link",
+   "label": "Historical Journal Entry",
+   "options": "Journal Entry",
+   "depends_on": "eval:doc.historical_baseline_method == 'Matched Journal Entry'",
+   "description": "Submitted Journal Entry whose Delivery Charges debit and Courier Finance credit exactly equal the selected return fees."
+  },
+  {
+   "fieldname": "historical_acknowledge_unresolved",
+   "fieldtype": "Check",
+   "default": "0",
+   "label": "Confirm old returns remain unresolved",
+   "depends_on": "eval:doc.historical_baseline_method == 'Unresolved cutoff'",
+   "description": "No old return costs are registered or posted. Returns on or before Covered Through stay blocked for manual review."
+  },
+  {
+   "fieldname": "historical_summary",
+   "fieldtype": "Small Text",
+   "label": "Baseline Summary",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_history",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "historical_parcel_count",
+   "fieldtype": "Int",
+   "label": "Historical Return Parcels",
+   "read_only": 1
+  },
+  {
+   "fieldname": "historical_amount",
+   "fieldtype": "Currency",
+   "label": "Historical Return Fees",
+   "precision": "2",
+   "read_only": 1
+  },
+  {
+   "fieldname": "historical_previewed_on",
+   "fieldtype": "Datetime",
+   "label": "Previewed On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "historical_confirmed_on",
+   "fieldtype": "Datetime",
+   "label": "Confirmed On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "historical_confirmed_by",
+   "fieldtype": "Link",
+   "label": "Confirmed By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "historical_digest",
+   "fieldtype": "Data",
+   "label": "Baseline Digest",
+   "hidden": 1,
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-02 10:00:00.000000",
+ "modified": "2026-12-26 19:30:00.000000",
  "modified_by": "Administrator",
  "module": "PostEx Integration",
  "name": "PostEx Account",

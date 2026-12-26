@@ -21,6 +21,7 @@ from postex_integration import settlement
 
 
 class Config:
+	company = "Test Company"
 	delivery_charges = "Delivery Charges - AN"
 	finance = "Courier Finance - AN"
 	tax_withheld = "PostEx Tax Withheld (Advance Tax) - AN"
@@ -175,22 +176,31 @@ class TestReturnShortfall(unittest.TestCase):
 
 
 class TestBookedReturnCost(unittest.TestCase):
-	def test_one_entry_is_summed(self):
-		rows = [{"entry": "ACC-JV-9", "debit": 179.40}]
+	def rows(self, entry, amount, remark="Return courier cost VM5522 / 2665", date="2026-12-01", finance=None, extra=None):
+		return [
+			{"entry": entry, "company": "Test Company", "account": Config.delivery_charges,
+			 "debit": amount, "credit": 0, "user_remark": remark},
+			{"entry": entry, "company": "Test Company", "account": finance or Config.finance,
+			 "debit": 0, "credit": amount, "user_remark": remark},
+		] + list(extra or [])
+
+	def test_one_exact_entry_is_read(self):
 		result, _fake = with_frappe(
 			lambda: settlement.booked_return_cost("SAL-ORD-1", ("2665", "VM5522"), Config()),
-			sql_rows=rows,
+			sql_rows=self.rows("ACC-JV-9", 179.40),
 		)
 		self.assertEqual(result, (179.40, "ACC-JV-9"))
 
-	def test_several_entries_are_added(self):
-		rows = [{"entry": "ACC-JV-9", "debit": 156.00}, {"entry": "ACC-JV-10", "debit": 23.40}]
+	def test_several_valid_entries_are_added(self):
+		rows = self.rows("ACC-JV-9", 156.00, remark="Return order VM5522") + self.rows(
+			"ACC-JV-10", 23.40, remark="Return tracking 2665"
+		)
 		booked, entry = with_frappe(
-			lambda: settlement.booked_return_cost("SAL-ORD-1", ("VM5522",), Config()),
+			lambda: settlement.booked_return_cost("SAL-ORD-1", ("VM5522", "2665"), Config()),
 			sql_rows=rows,
 		)[0]
 		self.assertEqual(booked, 179.40)
-		self.assertIn(entry, ("ACC-JV-9", "ACC-JV-10"))
+		self.assertEqual(entry, "ACC-JV-9")
 
 	def test_nothing_booked(self):
 		result, _fake = with_frappe(
@@ -205,16 +215,70 @@ class TestBookedReturnCost(unittest.TestCase):
 		self.assertEqual(result, (0.0, None))
 		self.assertEqual(fake.db.calls, [])
 
-	def test_query_matches_the_remark_and_the_charges_account(self):
-		_fake_result, fake = with_frappe(
+	def test_query_scopes_company_and_exact_remark_wildcards(self):
+		_result, fake = with_frappe(
 			lambda: settlement.booked_return_cost("SAL-ORD-1", ("VM5522", "2665"), Config())
 		)
 		params = fake.db.calls[0]
+		self.assertEqual(params["company"], "Test Company")
 		self.assertEqual(params["charges"], Config.delivery_charges)
-		self.assertEqual(params["finance"], "Courier Finance - AN")
-		self.assertEqual(params["debtors"], Config.debtors)
 		self.assertEqual(sorted([params["needle0"], params["needle1"]]), ["%2665%", "%VM5522%"])
 
+	def test_longer_identifier_is_not_an_exact_match(self):
+		rows = self.rows("ACC-JV-9", 179.40, remark="Return order VM55220 / 12665")
+		result, _fake = with_frappe(
+			lambda: settlement.booked_return_cost("SAL-ORD-1", ("2665", "VM5522"), Config()),
+			sql_rows=rows,
+		)
+		self.assertEqual(result, (0.0, None))
+
+	def test_hyphenated_longer_identifier_is_not_a_match(self):
+		rows = self.rows("ACC-JV-9", 179.40, remark="Return ORD-1234 / 2665")
+		result, _fake = with_frappe(
+			lambda: settlement.booked_return_cost("SAL-ORD-1", ("ORD-123",), Config()),
+			sql_rows=rows,
+		)
+		self.assertEqual(result, (0.0, None))
+
+	def test_wrong_company_or_extra_account_refuses_to_pool(self):
+		other_company = self.rows("ACC-JV-9", 179.40)
+		for row in other_company:
+			row["company"] = "Another Company"
+		with self.assertRaises(settlement.SettlementPostingError):
+			with_frappe(
+				lambda: settlement.booked_return_cost("SAL-ORD-1", ("VM5522",), Config()),
+				sql_rows=other_company,
+			)
+
+	def test_delivery_settlement_entry_is_not_a_return_cost(self):
+		rows = self.rows("ACC-JV-9", 179.40, extra=[{
+			"entry": "ACC-JV-9", "company": "Test Company", "account": Config.debtors,
+			"debit": 0, "credit": 179.40, "user_remark": "VM5522",
+		}])
+		result, _fake = with_frappe(
+			lambda: settlement.booked_return_cost("SAL-ORD-1", ("VM5522",), Config()),
+			sql_rows=rows,
+		)
+		self.assertEqual(result, (0.0, None))
+
+	def test_extra_non_debtor_account_still_refuses_to_pool(self):
+		rows = self.rows("ACC-JV-9", 179.40, extra=[{
+			"entry": "ACC-JV-9", "company": "Test Company", "account": "Suspense",
+			"debit": 0, "credit": 10, "user_remark": "VM5522",
+		}])
+		with self.assertRaises(settlement.SettlementPostingError):
+			with_frappe(
+				lambda: settlement.booked_return_cost("SAL-ORD-1", ("VM5522",), Config()),
+				sql_rows=rows,
+			)
+
+	def test_unbalanced_entry_raises_instead_of_duplicating(self):
+		rows = self.rows("ACC-JV-9", 179.40, finance="Wrong Finance")
+		with self.assertRaisesRegex(settlement.SettlementPostingError, "clean"):
+			with_frappe(
+				lambda: settlement.booked_return_cost("SAL-ORD-1", ("VM5522",), Config()),
+				sql_rows=rows,
+			)
 
 if __name__ == "__main__":
 	unittest.main()

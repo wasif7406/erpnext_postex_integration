@@ -1,14 +1,16 @@
 """Check a frozen parsed file, collect individual decisions, then apply under the payout lock."""
 
+import json
 from html import escape
 
 import frappe
 from frappe.utils import cint, flt, now_datetime
 
-from . import settlement_log
+from . import history_setup, settlement_log
+from .parcel_upload import ParcelUpload, checked_actions
 from .config import get_account
 from .replacements import process_replacement
-from .upload_review import FINAL, choices, compare_payouts, credits, digest, review_key
+from .upload_review import FINAL, RECONCILING, choices, compare_payouts, credits, digest, review_key
 
 
 class Review:
@@ -34,7 +36,9 @@ class Review:
 				if not choice:
 					raise ValueError('Order match changed since Check. Run Check again.')
 				entry.update(choice)
-				if choice['decision'] == 'Skip':
+				if choice['decision'] == 'Exclude':
+					entry['notes'] = 'Permanently excluded by reviewer'
+				elif choice['decision'] == 'Skip':
 					entry['notes'] = 'Skipped by reviewer · no changes'
 				else:
 					posted = process_replacement(config, order, row, choice, dry_run)
@@ -56,8 +60,11 @@ class Review:
 
 
 def _save(doc):
-	doc.flags.postex_reconciling = True
-	doc.save()
+	doc.flags.postex_reconciling = RECONCILING
+	try:
+		doc.save()
+	finally:
+		doc.flags.postex_reconciling = None
 	frappe.db.commit()
 
 
@@ -78,7 +85,7 @@ def run(account, name, dry_run, modified=None):
 			frappe.throw('Run Check before applying this upload.')
 		if cint(account_doc.dry_run):
 			frappe.throw('This account is in dry-run mode. Nothing was posted.')
-		blocker = settlement_log.apply_blocker(doc.from_date, doc.allow_full_history)
+		blocker = history_setup.apply_blocker(account_doc, doc.from_date)
 		if blocker:
 			frappe.throw(blocker)
 	path = settlement_file_path(doc)
@@ -94,28 +101,34 @@ def run(account, name, dry_run, modified=None):
 	if not rows or fingerprint != digest(doc, path):
 		frappe.throw('The file is empty or changed while being read. Check the file again.')
 
+	expected = None if dry_run else checked_actions(doc)
+
 	def execute(review, preview):
+		parcels = ParcelUpload(doc, review, expected)
 		result = settlement_log.reconcile(account, path, dry_run=preview, from_date=doc.from_date,
-		                                  parsed_rows=rows, zero_handler=review)
+		                                  parsed_rows=rows, zero_handler=review, parcel_handler=parcels)
 		if result.get('skipped'):
 			frappe.throw(str(result['skipped']))
 		if result.get('unaccounted_rows') or result['rows'] != len(rows):
 			frappe.throw('Row totals do not reconcile. Review the file before proceeding.')
-		return result
+		if preview and parcels.errors:
+			frappe.throw(escape(parcels.errors[0]))
+		return result, parcels
 
 	review = Review(selected)
-	result = execute(review, True)
+	result, parcels = execute(review, True)
 	if not dry_run:
 		# Preflight every Add before the first parcel can commit. A changed or deleted
 		# match must never turn a fee-only decision into a new stock movement.
 		if review.errors:
 			frappe.throw(escape(review.errors[0]))
-		if {r['tracking'] for r in review.rows} != {key[0] for key in selected}:
+		resolved = {r['tracking'] for r in result['parcel_rows'] if r['outcome'] in ('verified_covered', 'excluded')}
+		if {r['tracking'] for r in review.rows} != {key[0] for key in selected} - resolved:
 			frappe.throw('Zero-COD rows changed. Run Check again.')
 		doc.status = 'Applying'
 		_save(doc)
 		review = Review(selected)
-		result = execute(review, False)
+		result, parcels = execute(review, False)
 		if result.get('dry_run'):
 			frappe.throw('The account is now in dry-run mode. Check again.')
 
@@ -123,8 +136,16 @@ def run(account, name, dry_run, modified=None):
 	              'return_already_booked', 'nothing_due', 'unpaid'):
 		doc.set(field, result.get(field, 0))
 	doc.partial_count = len(result.get('partial') or [])
+	if dry_run:
+		doc.checked_actions = json.dumps(parcels.actions, sort_keys=True)
+	audit = parcels.audit(result)
+	doc.set('parcel_outcomes', audit)
 	doc.set('zero_review', review.rows)
 	doc.set('exceptions', _settlement_exceptions(result))
+	for row in audit:
+		if row['outcome'] == 'needs_review':
+			doc.append('exceptions', {'result': 'Needs Review', 'tracking': row['tracking'],
+			                          'order_ref': row['order_ref'], 'detail': row['reason'][:500]})
 	doc.set('booked', [])
 	if not dry_run:
 		for key, kind, doctype in (('charges_entries', 'Settlement charges', 'Journal Entry'),
@@ -143,7 +164,8 @@ def run(account, name, dry_run, modified=None):
 		doc.status = 'Applied with Exceptions' if doc.exceptions or differences else 'Applied'
 		doc.applied_on = now_datetime()
 	zero = f'{len(review.rows)} zero-COD to review' if dry_run else f"{sum(r.get('decision') == 'Skip' for r in review.rows)} skipped by choice"
-	doc.summary = (f"{doc.rows} rows · {doc.settled} {'to settle' if dry_run else 'settled'} · "
+	covered = sum(result['outcomes'].get(k, 0) for k in ('verified_covered', 'historical_covered'))
+	doc.summary = (f"{doc.rows} rows · {covered} covered · {doc.settled} {'to settle' if dry_run else 'settled'} · "
 	               f"{doc.return_charges} new return costs · {zero} · {len(doc.exceptions)} exceptions")
 	if differences:
 		doc.summary += f' · {differences} wallet differences'

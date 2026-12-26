@@ -6,9 +6,10 @@ import re
 from decimal import Decimal
 from pathlib import Path
 
-INPUTS = ('account', 'settlement_file', 'from_date', 'allow_full_history', 'wallet_credits')
+RECONCILING = object()  # A browser cannot supply this server-only identity.
+INPUTS = ('account', 'settlement_file', 'from_date', 'wallet_credits')
 FINAL = ('Applied', 'Applied with Exceptions')
-DECISIONS = ('decision', 'customer', 'item_code', 'qty', 'warehouse')
+DECISIONS = ('decision', 'customer', 'item_code', 'qty', 'warehouse', 'reason')
 
 
 def digest(doc, path):
@@ -31,8 +32,10 @@ def choices(rows):
 		key = review_key(row)
 		if key in selected or not key[0]:
 			raise ValueError('Zero-COD review has missing or repeated rows. Run Check again.')
-		if row.get('decision') not in ('Add', 'Skip'):
-			raise ValueError(f'{key[0]}: choose Add or Skip for each zero-COD delivery.')
+		if row.get('decision') not in ('Add', 'Skip', 'Exclude'):
+			raise ValueError(f'{key[0]}: choose Add or Skip, or explicitly Exclude with a reason.')
+		if row.get('decision') == 'Exclude' and not str(row.get('reason') or '').strip():
+			raise ValueError(f'{key[0]}: a permanent exclusion requires a reason.')
 		if row.get('decision') == 'Add' and not key[2]:
 			if not all(row.get(k) for k in ('customer', 'item_code', 'warehouse')) or float(row.get('qty') or 0) <= 0:
 				raise ValueError(f'{key[0]}: select customer, stock item, quantity and warehouse.')

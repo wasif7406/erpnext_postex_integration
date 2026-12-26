@@ -35,6 +35,7 @@ cannot drift apart:
   twice, which is how four settled invoices ended up showing a customer advance.
 """
 
+import re
 import uuid
 
 import frappe
@@ -86,8 +87,8 @@ def _failure_entry(result, sales_order, error):
 
 
 def _new_savepoint(label: str) -> str:
-	# claim_field() commits, so a second run of the same loop must never reuse a
-	# savepoint name from an earlier row: rolling back would undo a settled row.
+	# Unique per attempt so a rolled-back earlier savepoint can never be reused
+	# by a later row in the same caller transaction.
 	return f"postex_{label}_{uuid.uuid4().hex[:12]}"
 
 
@@ -114,7 +115,6 @@ def _cancel_quietly(doc) -> bool:
 	try:
 		doc.flags.ignore_permissions = True
 		doc.cancel()
-		frappe.db.commit()
 		return frappe.db.get_value(doc.doctype, doc.name, "docstatus") == 2
 	except Exception:
 		log_error(
@@ -202,7 +202,7 @@ def reconcile_account(account: str, limit: int = MAX_PAYMENT_STATUS_CALLS) -> di
 		select name, customer, company, shopify_order_number, grand_total,
 		       custom_postex_tracking_number, custom_postex_sales_invoice,
 		       custom_postex_delivery_fee, custom_postex_delivery_tax,
-		       custom_postex_charges_entry, custom_postex_payout_entry
+		       custom_postex_charges_entry, custom_postex_payout_entry, po_no
 		from `tabSales Order`
 		where docstatus = 1
 		  and company = %(company)s
@@ -269,24 +269,51 @@ def reconcile_account(account: str, limit: int = MAX_PAYMENT_STATUS_CALLS) -> di
 			_failure_entry(result, order.name, message)
 			continue
 
+		row = {
+			"tracking": tracking,
+			"ref": order.get("po_no") or order.get("shopify_order_number") or "",
+			"status": "Delivered",
+			"cod": flt(order.get("grand_total")),
+			"fee": order.get("custom_postex_delivery_fee"),
+			"gst": order.get("custom_postex_delivery_tax"),
+			"itwh": None,
+			"stwh": None,
+			"cpr": cpr,
+			"cpr_date": settled_on,
+			"delivered_on": settled_on,
+		}
+		covered = False
+		links = ("charges_entries", "payments", "already_settled")
+		link_sizes = {key: len(result.get(key) or []) for key in links}
 		try:
-			settle_order(
-				config,
-				order,
-				invoice,
-				settled_on=settled_on,
-				cpr=cpr,
-				tracking=tracking,
-				result=result,
-			)
-			# Commit before counting it: a failed commit is not a settlement.
+			from .parcel_events import posting
+
+			with posting(config, order, row, "Delivery", source="API") as event:
+				if event.covered:
+					covered = True
+				else:
+					settle_order(
+						config,
+						order,
+						invoice,
+						settled_on=settled_on,
+						cpr=cpr,
+						tracking=tracking,
+						result=result,
+					)
+					event.finish()
+			# Commit before counting it: coverage and accounting commit together.
 			frappe.db.commit()
 		except Exception as exc:
+			frappe.db.rollback()
+			for key in links:
+				del result[key][link_sizes[key]:]
 			if not getattr(exc, "failure_recorded", False):
 				bump_failures(order.name, "settlement", str(exc))
 			_failure_entry(result, order.name, exc)
 			continue
-		result["settled"] += 1
+		if not covered:
+			result["settled"] += 1
 
 	frappe.db.commit()
 	return result
@@ -540,26 +567,28 @@ def return_shortfall(total, booked=0.0) -> float:
 	return 0.0 if remaining < CHARGE_EPSILON else remaining
 
 
+def _return_remark_matches(remark: str, needles) -> bool:
+	"""True only for a whole identifier, never an order number inside a longer one."""
+	for needle in needles:
+		pattern = rf"(?<![A-Za-z0-9_-]){re.escape(needle)}(?![A-Za-z0-9_-])"
+		if re.search(pattern, remark, re.IGNORECASE):
+			return True
+	return False
+
+
+def _like_literal(value: str) -> str:
+	return "%" + value.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+
+
 def booked_return_cost(sales_order: str, keys, config: AccountConfig):
 	"""(delivery charges already booked, entry) for one returned parcel.
 
-	A return produces no invoice, so there is nothing to reference the way a
-	settlement charge references one. The only place an entry identifies the
-	parcel is its **remark** — the app writes the order reference there, and so
-	does anyone mirroring it by hand — so match the tracking and the order
-	reference.
-
-	The match is narrowed to the return-leg *shape* as well, because a
-	delivered-then-returned parcel also has a settlement entry that debits
-	`Delivery Charges` and names the same reference:
-
-	  * it **credits** `Courier Finance` (the wallet pays the failed attempt), and
-	  * it has **no `Debtors` row** — a settlement charge always credits the
-	    receivable (or `Unsettled COD` when the invoice was already cleared).
-
-	Without this, a manual catch-up journal entry for a return cost (which never
-	sets `custom_postex_return_charges_entry`) was booked a second time by the
-	next settlement-log upload.
+	A return produces no invoice, so an entry identifies the parcel by both its
+	ledger shape and an **exact** identifier in its remark. Each candidate entry
+	is checked independently: same company, submitted, balanced, Delivery Charges
+	debit matched 1:1 by Courier Finance credit, no Debtors or other account.
+	Amounts are never pooled from entries whose classification fails, and an
+	identifier inside a longer order number or tracking number is not a match.
 	"""
 	needles = []
 	for key in keys or ():
@@ -570,45 +599,110 @@ def booked_return_cost(sales_order: str, keys, config: AccountConfig):
 		return 0.0, None
 
 	params = {
+		"company": config.company,
 		"charges": config.delivery_charges,
-		"finance": config.finance,
-		"debtors": config.debtors,
 	}
 	likes = []
 	for index, needle in enumerate(needles):
-		params[f"needle{index}"] = f"%{needle}%"
-		likes.append(f"je.user_remark like %(needle{index})s")
+		params[f"needle{index}"] = _like_literal(needle)
+		likes.append(f"je.user_remark like %(needle{index})s escape '!'")
 
 	rows = frappe.db.sql(
 		f"""
-		select je.name as entry, sum(jea.debit_in_account_currency) as debit
+		select je.name as entry, je.company as company,
+		       jea.account as account,
+		       ifnull(jea.debit_in_account_currency, 0) as debit,
+		       ifnull(jea.credit_in_account_currency, 0) as credit,
+		       je.user_remark as user_remark
 		from `tabJournal Entry` je
 		join `tabJournal Entry Account` jea on jea.parent = je.name
 		where je.docstatus = 1
-		  and jea.account = %(charges)s
+		  and je.company = %(company)s
+		  and je.name in (
+		      select parent from `tabJournal Entry Account`
+		      where account = %(charges)s
+		        and ifnull(debit_in_account_currency, 0) > 0
+		  )
 		  and ({" or ".join(likes)})
-		  and exists (
-		      select 1 from `tabJournal Entry Account` paid
-		      where paid.parent = je.name
-		        and paid.account = %(finance)s
-		        and paid.credit_in_account_currency > 0
-		  )
-		  and not exists (
-		      select 1 from `tabJournal Entry Account` recv
-		      where recv.parent = je.name
-		        and recv.account = %(debtors)s
-		  )
-		group by je.name
+		order by je.name, jea.idx
 		""",
 		params,
 		as_dict=True,
 	)
+
+	entries = {}
+	for row in rows or []:
+		remark = str(row.get("user_remark") or "")
+		if not _return_remark_matches(remark, needles):
+			continue
+		name = str(row.get("entry") or "").strip()
+		if not name:
+			continue
+		if row.get("company") != config.company:
+			raise SettlementPostingError(
+				f"return-cost Journal Entry {name} does not belong to {config.company}",
+				"return_cost",
+			)
+		entry = entries.setdefault(
+			name,
+			{
+				"company": row.get("company"),
+				"charges_debit": 0.0,
+				"charges_credit": 0.0,
+				"finance_debit": 0.0,
+				"finance_credit": 0.0,
+				"debtors": 0.0,
+				"other_debit": 0.0,
+				"other_credit": 0.0,
+				"total_debit": 0.0,
+				"total_credit": 0.0,
+			},
+		)
+		account = str(row.get("account") or "").strip()
+		debit = flt(row.get("debit"))
+		credit = flt(row.get("credit"))
+		entry["total_debit"] += debit
+		entry["total_credit"] += credit
+		if account == config.delivery_charges:
+			entry["charges_debit"] += debit
+			entry["charges_credit"] += credit
+		elif account == config.finance:
+			entry["finance_debit"] += debit
+			entry["finance_credit"] += credit
+		elif account == config.debtors:
+			entry["debtors"] += debit + credit
+		else:
+			entry["other_debit"] += debit
+			entry["other_credit"] += credit
+
 	booked = 0.0
-	entry = None
-	for row in rows:
-		booked = flt(booked + flt(row["debit"]), 2)
-		entry = entry or row["entry"]
-	return flt(booked, 2), entry
+	first = None
+	for name, entry in entries.items():
+		if entry["debtors"] > CHARGE_EPSILON:
+			# A delivered parcel's own settlement charge is not a return cost.
+			continue
+		if entry["company"] != config.company:
+			raise SettlementPostingError(
+				f"return-cost Journal Entry {name} does not belong to {config.company}",
+				"return_cost",
+			)
+		if (
+			abs(entry["total_debit"] - entry["total_credit"]) > CHARGE_EPSILON
+			or entry["charges_debit"] <= CHARGE_EPSILON
+			or entry["charges_credit"] > CHARGE_EPSILON
+			or entry["finance_debit"] > CHARGE_EPSILON
+			or abs(entry["charges_debit"] - entry["finance_credit"]) > CHARGE_EPSILON
+			or entry["other_debit"] > CHARGE_EPSILON
+			or entry["other_credit"] > CHARGE_EPSILON
+		):
+			raise SettlementPostingError(
+				f"return-cost candidate Journal Entry {name} is not a clean "
+				"Dr Delivery Charges / Cr Courier Finance entry; verify it manually",
+				"return_cost",
+			)
+		booked += entry["charges_debit"]
+		first = first or name
+	return flt(booked, 2), first
 
 
 def _booked_charges(invoice_name: str, config: AccountConfig):
@@ -629,6 +723,7 @@ def _booked_charges(invoice_name: str, config: AccountConfig):
 		from `tabJournal Entry` je
 		join `tabJournal Entry Account` jea on jea.parent = je.name
 		where je.docstatus = 1
+		  and je.company = %(company)s
 		  and jea.account in %(accounts)s
 		  and je.name in (
 		      select parent from `tabJournal Entry Account`
@@ -643,6 +738,7 @@ def _booked_charges(invoice_name: str, config: AccountConfig):
 			"accounts": (config.delivery_charges, config.tax_withheld),
 			"invoice": invoice_name,
 			"debtors": config.debtors,
+			"company": config.company,
 		},
 		as_dict=True,
 	)
@@ -826,8 +922,7 @@ def _book_charges(
 	# Claim the order *conditionally*: a concurrent run may have booked its own
 	# charges entry while this one was submitting. `allow=existing` takes over a
 	# link left on a cancelled/draft entry by an interrupted run.
-	# claim_field() commits, so once it runs the savepoint above is released;
-	# the loss path cancels the submitted entry instead of rolling back.
+	# The caller owns the transaction; the claim must not commit on its own.
 	try:
 		claimed = claim_field(
 			"Sales Order",
@@ -835,6 +930,7 @@ def _book_charges(
 			"custom_postex_charges_entry",
 			je.name,
 			allow=existing or stale,
+			commit=False,
 		)
 	except Exception as exc:
 		_rollback_savepoint(savepoint)  # safe no-op if claim_field committed
@@ -866,8 +962,8 @@ def _book_charges(
 			update_modified=False,
 		)
 	except Exception as exc:
-		# The submitted entry and SO link are committed by claim_field. The
-		# retry sees them in the ledger and adopts the invoice link.
+		# The caller owns the transaction; a retry sees the ledger and adopts
+		# the invoice link.
 		raise SettlementPostingError(f"charges invoice link: {exc}", "charges") from exc
 	result.setdefault("charges_entries", []).append(je.name)
 
@@ -914,8 +1010,8 @@ def _create_payment(config: AccountConfig, group, result):
 	# Claim every order of the group. The claim is a conditional UPDATE, so a
 	# concurrent run that already paid one of them makes us the loser instead of
 	# silently overwriting its link (which is what duplicated payouts before).
-	# claim_field() commits each claim, so a later loss must cancel our submitted
-	# entry (and release only claims we made) rather than use the savepoint.
+	# Claims belong to the caller's transaction. A later loss aborts the event
+	# and its caller rolls back the submitted entry and any claims.
 	claimed = []
 	try:
 		for sales_order in group["orders"]:
@@ -961,24 +1057,15 @@ def _create_payment(config: AccountConfig, group, result):
 		for sales_order in claimed:
 			clear_failures(sales_order)
 	except Exception as exc:
-		# The payment and claims are already committed. Undo partial stamping:
-		# a retry sees the zero outstanding invoice and repairs its custom links
-		# without paying twice.
+		# Undo partial stamping; the caller rolls back the payment and claims
+		# together if verification or event completion fails.
 		_rollback_savepoint(stamp_savepoint)
 		raise SettlementPostingError(
 			f"payment {group['cpr']}/{group['customer']} posted but stamping failed: {exc}",
 			"payment",
 		) from exc
-	try:
-		frappe.db.commit()
-	except Exception as exc:
-		raise SettlementPostingError(
-			f"payment {group['cpr']}/{group['customer']} posted but commit failed: {exc}",
-			"payment",
-		) from exc
-
-	# `settle_order` leaves the settled counter to its caller: CSV increments it
-	# after a successful return, polling only after its commit succeeds.
+	# No commit here: the event's caller commits only after verification and the
+	# parcel-coverage record succeed together.
 	result.setdefault("payments", []).append(pe.name)
 	return pe.name
 
@@ -1011,7 +1098,7 @@ def _claim_payout(sales_order: str, payment_entry: str) -> bool:
 	that was never submitted, the order would otherwise be unclaimable forever.
 	A link to a *submitted* entry is a real claim and is never taken over.
 	"""
-	if claim_field("Sales Order", sales_order, "custom_postex_payout_entry", payment_entry):
+	if claim_field("Sales Order", sales_order, "custom_postex_payout_entry", payment_entry, commit=False):
 		return True
 	current = frappe.db.get_value("Sales Order", sales_order, "custom_postex_payout_entry")
 	if current and not _is_submitted("Payment Entry", current):
@@ -1021,6 +1108,7 @@ def _claim_payout(sales_order: str, payment_entry: str) -> bool:
 			"custom_postex_payout_entry",
 			payment_entry,
 			allow=current,
+			commit=False,
 		)
 	return False
 
@@ -1046,7 +1134,6 @@ def _drop_duplicate_payment(pe, claimed, group):
 				""",
 				(tuple(claimed), pe.name),
 			)
-			frappe.db.commit()
 		except Exception as exc:
 			return f"cancelled {pe.name} but could not release claims: {exc}"
 	return None

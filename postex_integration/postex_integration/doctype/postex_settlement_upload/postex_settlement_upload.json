@@ -2,7 +2,7 @@
  "actions": [],
  "autoname": "format:PXSL-{YYYY}-{####}",
  "creation": "2026-11-26 10:00:00.000000",
- "description": "One PostEx Settlement Logs upload: check it (read-only), review zero-COD rows, and then apply it so settled invoices and return costs are booked from the courier's own file.",
+ "description": "One PostEx Settlement Logs upload: check it (read-only), review any zero-COD decisions, and apply the settlements and return costs the file proves.",
  "doctype": "DocType",
  "editable_grid": 1,
  "engine": "InnoDB",
@@ -11,6 +11,7 @@
   "company",
   "settlement_file",
   "column_break_1",
+  "section_advanced",
   "from_date",
   "allow_full_history",
   "section_status",
@@ -18,8 +19,11 @@
   "summary",
   "wallet_difference_count",
   "check_digest",
+  "checked_actions",
   "section_zero_review",
   "zero_review",
+  "section_outcomes",
+  "parcel_outcomes",
   "section_cpr",
   "cpr_summary",
   "wallet_credits",
@@ -71,23 +75,32 @@
    "fieldtype": "Column Break"
   },
   {
-   "description": "First payout date not already covered by earlier entries.",
+   "fieldname": "section_advanced",
+   "fieldtype": "Section Break",
+   "label": "Advanced options",
+   "collapsible": 1
+  },
+  {
+   "description": "Optional: only reconcile rows on or after this date. Leave blank to check the whole file; parcels already booked are detected using their accounting records.",
    "fieldname": "from_date",
    "fieldtype": "Date",
-   "label": "Reconcile From"
+   "label": "From date (optional)"
   },
   {
    "default": "0",
    "depends_on": "eval:!doc.from_date",
-   "description": "Only if no earlier lump entries cover this file. Applying all history may duplicate charges.",
+   "description": "Legacy audit flag. Full-history bypass is no longer used for applying.",
    "fieldname": "allow_full_history",
    "fieldtype": "Check",
-   "label": "Allow Full History"
+   "label": "Legacy full-history flag (audit only)",
+   "hidden": 1,
+   "read_only": 1
   },
   {
    "fieldname": "section_status",
    "fieldtype": "Section Break",
-   "label": "Summary"
+   "label": "Summary",
+   "collapsible": 0
   },
   {
    "default": "Draft",
@@ -101,15 +114,17 @@
    "hidden": 1
   },
   {
-   "fieldname": "checked_on",
-   "fieldtype": "Datetime",
-   "label": "Checked On",
-   "read_only": 1
+   "fieldname": "summary",
+   "fieldtype": "Small Text",
+   "label": "Summary",
+   "read_only": 1,
+   "hide_label": 1
   },
   {
-   "fieldname": "applied_on",
-   "fieldtype": "Datetime",
-   "label": "Applied On",
+   "fieldname": "wallet_difference_count",
+   "fieldtype": "Int",
+   "hidden": 1,
+   "label": "Wallet differences",
    "read_only": 1
   },
   {
@@ -120,16 +135,38 @@
    "read_only": 1
   },
   {
-   "fieldname": "section_zero_review",
-   "fieldtype": "Section Break",
-   "label": "Zero-COD review"
+   "fieldname": "checked_actions",
+   "fieldtype": "Long Text",
+   "label": "Checked Actions",
+   "hidden": 1,
+   "read_only": 1
   },
   {
-   "description": "Choose Add or Skip per parcel. Open the row to select replacement details for a missing order. Existing orders: fee only.",
+   "fieldname": "section_zero_review",
+   "fieldtype": "Section Break",
+   "label": "Zero-COD review",
+   "description": "Choose Add or Skip for each parcel, or Exclude with a reason to leave it out permanently."
+  },
+  {
+   "description": "Per parcel decision. Add books only what is missing; for a missing order open the row and choose the replacement details. Skip leaves the parcel untouched for this check. Exclude requires a reason and records that the parcel must not be posted.",
    "fieldname": "zero_review",
    "fieldtype": "Table",
    "label": "Zero-COD Review",
    "options": "PostEx Zero COD Review"
+  },
+  {
+   "fieldname": "section_outcomes",
+   "fieldtype": "Section Break",
+   "label": "Parcel outcomes (audit)",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "parcel_outcomes",
+   "fieldtype": "Table",
+   "label": "Parcel Outcomes",
+   "options": "PostEx Settlement Outcome",
+   "read_only": 1,
+   "description": "Read-only audit of reconciled, covered, excluded and failed parcels."
   },
   {
    "collapsible": 1,
@@ -154,13 +191,6 @@
    "fieldname": "section_result",
    "fieldtype": "Section Break",
    "label": "Row counts and audit details"
-  },
-  {
-   "fieldname": "summary",
-   "fieldtype": "Small Text",
-   "label": "Summary",
-   "read_only": 1,
-   "hide_label": 1
   },
   {
    "fieldname": "outcome_summary",
@@ -227,6 +257,18 @@
    "read_only": 1
   },
   {
+   "fieldname": "checked_on",
+   "fieldtype": "Datetime",
+   "label": "Checked On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "applied_on",
+   "fieldtype": "Datetime",
+   "label": "Applied On",
+   "read_only": 1
+  },
+  {
    "collapsible": 1,
    "fieldname": "section_exceptions",
    "fieldtype": "Section Break",
@@ -250,13 +292,6 @@
    "fieldtype": "Table",
    "label": "Booked",
    "options": "PostEx Settlement Booking",
-   "read_only": 1
-  },
-  {
-   "fieldname": "wallet_difference_count",
-   "fieldtype": "Int",
-   "hidden": 1,
-   "label": "Wallet differences",
    "read_only": 1
   }
  ],

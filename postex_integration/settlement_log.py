@@ -15,6 +15,8 @@ where the CSV cannot prove a complete split or timing picture.
 import csv
 import os
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
@@ -22,7 +24,7 @@ import frappe
 from frappe.utils import flt
 
 from .config import AccountConfig, get_account
-from .constants import PAYMENT_NOT_PAID, PAYMENT_PAID
+from .constants import PAYMENT_APPROX, PAYMENT_NOT_DUE, PAYMENT_NOT_PAID, PAYMENT_PAID
 from .exceptions import PostExConfigError
 from .settlement import booked_return_cost, settle_order, tracking_conflict
 from .utils import existing_invoice, log_error
@@ -80,7 +82,53 @@ OUTCOME_KEYS = (
 	"return_costs",
 	"return_already_booked",
 	"return_no_cost",
+	"verified_covered",
+	"needs_review",
+	"excluded",
+	"historical_covered",
 	"failed",
+)
+
+# Outcomes a parcel handler may return without invoking process().  They only
+# describe why no accounting action was taken; they never claim to have posted.
+HANDLER_SKIP_OUTCOMES = frozenset(
+	("verified_covered", "needs_review", "excluded", "historical_covered")
+)
+HANDLER_NO_PROCESS_OUTCOMES = HANDLER_SKIP_OUTCOMES | {"failed"}
+_FINALIZE_DEFERRED = ContextVar("postex_settlement_finalize_deferred", default=0)
+
+# Result fields an accounting process can mutate. If the handler rolls a
+# process success back and downgrades it to failed/needs_review, these are
+# restored; failure and review details are retained.
+_PROCESS_SCALARS = (
+	"settled",
+	"already_paid",
+	"nothing_due",
+	"unpaid",
+	"return_charges",
+	"return_already_booked",
+	"return_no_cost",
+	"needs_review",
+	"verified_covered",
+	"excluded",
+	"historical_covered",
+)
+_PROCESS_LISTS = (
+	"already_settled",
+	"partial",
+	"zero_review",
+	"unpaid_rows",
+	"return_costs",
+	"return_link_issues",
+	"unmatched",
+	"ambiguous_matches",
+	"no_invoice",
+	"invoice_not_submitted",
+	"duplicate_trackings",
+	"duplicate_rows",
+	"unsupported_status",
+	"charges_entries",
+	"payments",
 )
 
 
@@ -299,15 +347,18 @@ def _validate_snapshot(parsed_rows) -> list:
 # ---------------------------------------------------------------------------
 # Cutover and payment state
 # ---------------------------------------------------------------------------
-def apply_blocker(from_date, allow_full_history):
-	"""Why an *apply* must be refused, or None when it may go ahead."""
-	if from_date or allow_full_history:
+def apply_blocker(from_date, allow_full_history=False):
+	"""Legacy cutover guard. Full-history replay is no longer enabled here.
+
+	The parcel-handler path uses its coverage records and its own guard. A legacy
+	caller with no cutover cannot bypass the guard by ticking the old override.
+	"""
+	if from_date:
 		return None
 	return (
-		"Set 'Reconcile From' (the day after the last CPR already reconciled) or tick "
-		"'Allow Full History' before applying. Without a cutover every historical parcel "
-		"is re-processed and the courier costs already covered by a lump journal entry "
-		"would be booked twice."
+		"Set 'Reconcile From' (the day after the last CPR already reconciled). "
+		"The legacy full-history override is disabled; use parcel reconciliation "
+		"for a complete export."
 	)
 
 
@@ -321,11 +372,22 @@ def as_cutover_date(value) -> str:
 
 
 def row_before_cutover(row, from_date) -> bool:
-	"""True when this log row predates the cutover (or has no date at all)."""
+	"""True when this row's best available settlement date predates the cutover.
+
+	Prefer the final reserve CPR date, then the upfront CPR date. The delivery date is
+	only a last resort when neither payout date is present (and no date at all
+	still behaves conservatively as before the cutover).
+	"""
 	cutover = as_cutover_date(from_date)
 	if not cutover:
 		return False
-	return (row.get("cpr_date") or row.get("delivered_on") or "") < cutover
+	payout_date = (
+		row.get("cpr_date")
+		or row.get("upfront_cpr_date")
+		or row.get("delivered_on")
+		or ""
+	)
+	return str(payout_date)[:10] < cutover
 
 
 def payment_legs(row) -> float:
@@ -596,6 +658,12 @@ def _base_result(account, path, cutover, effective_dry_run, config_dry_run=False
 		"duplicate_trackings": [],
 		"duplicate_rows": [],
 		"unsupported_status": [],
+		"needs_review_rows": [],
+		"verified_covered": 0,
+		"needs_review": 0,
+		"excluded": 0,
+		"historical_covered": 0,
+		"parcel_rows": [],
 		"charges_entries": [],
 		"payments": [],
 		"failed": [],
@@ -620,8 +688,94 @@ def _outcome(result, key, row=None):
 		"ambiguous",
 		"duplicate_tracking",
 		"failed",
+		"verified_covered",
+		"needs_review",
+		"excluded",
+		"historical_covered",
 	):
 		_flag_for_outcome(result, row, key)
+
+
+_OUTCOME_REASONS = {
+	"settled": "settled from settlement log",
+	"already_settled": "invoice already settled without a new payment entry",
+	"already_paid": "invoice payment status already recorded as paid",
+	"nothing_due": "zero-COD delivery handled",
+	"zero_review": "zero-COD delivery requires review",
+	"unpaid": "no payment leg has landed",
+	"partial": "partial payment only; invoice not settled",
+	"return_costs": "return cost booked",
+	"return_already_booked": "return cost already booked",
+	"return_no_cost": "return row has no cost",
+	"unmatched": "no unique Sales Order matched",
+	"duplicate_tracking": "tracking is also used by another Sales Order",
+	"no_invoice": "delivered order has no submitted Sales Order invoice",
+	"invoice_not_submitted": "linked invoice is not submitted",
+	"failed": "reconciliation failed; see failed entries",
+	"verified_covered": "covered by an existing settlement record",
+	"needs_review": "settlement requires manual review",
+	"excluded": "excluded from settlement",
+	"historical_covered": "covered by historical settlement records",
+	"skipped_before_cutover": "before the selected settlement cutover",
+	"duplicate_row": "duplicate tracking number in this file",
+	"unsupported_status": "unsupported transaction status",
+	"ambiguous": "multiple or conflicting Sales Order matches",
+}
+
+
+def _outcome_reason(result, row, outcome):
+	"""A short human-readable reason for one parcel-row outcome."""
+	if outcome == "failed":
+		tracking = row.get("tracking")
+		for item in reversed(result.get("failed") or []):
+			if isinstance(item, dict) and item.get("tracking") == tracking and item.get("error"):
+				return str(item["error"])[:500]
+	if outcome == "skipped_before_cutover":
+		return f"before selected cutover {result.get('from_date') or ''}".strip()
+	if outcome == "needs_review":
+		tracking = row.get("tracking")
+		for item in reversed(result.get("needs_review_rows") or []):
+			if item.get("tracking") == tracking and item.get("reason"):
+				return str(item["reason"])[:500]
+	return _OUTCOME_REASONS.get(outcome, str(outcome))
+
+
+def _record_parcel_row(result, row, outcome):
+	"""Record the single final outcome of every valid CSV row."""
+	result.setdefault("parcel_rows", []).append(
+		{
+			"line": row.get("line"),
+			"tracking": row.get("tracking") or "",
+			"order_ref": row.get("ref") or "",
+			"outcome": outcome,
+			"reason": _outcome_reason(result, row, outcome),
+		}
+	)
+
+
+def _snapshot_process_result(result):
+	return (
+		{key: result.get(key, 0) for key in _PROCESS_SCALARS},
+		{key: list(result.get(key) or []) for key in _PROCESS_LISTS},
+	)
+
+
+def _restore_process_result(result, snapshot):
+	"""Undo accounting counters/lists from a process result the handler rejected."""
+	scalars, lists = snapshot
+	for key, value in scalars.items():
+		result[key] = value
+	for key, value in lists.items():
+		result[key] = list(value)
+
+
+def _row_review_recorded(result, row):
+	tracking = row.get("tracking")
+	return any(
+		item.get("tracking") == tracking
+		for item in (result.get("needs_review_rows") or [])
+		if isinstance(item, dict)
+	)
 
 
 def _record_failure(result, config, order, row, step, error, reference=None):
@@ -661,11 +815,29 @@ def _merge_sub_failures(result, config, order, row, sub_failed, step):
 			_record_failure(result, config, order, row, step, str(item))
 
 
+@contextmanager
+def _defer_finalization():
+	"""Keep the parcel handler's transaction boundary intact.
+
+	Inside process() the legacy helpers must not commit or roll back a parcel;
+	the handler records coverage and owns the final transaction decision.
+	"""
+	token = _FINALIZE_DEFERRED.set(_FINALIZE_DEFERRED.get() + 1)
+	try:
+		yield
+	finally:
+		_FINALIZE_DEFERRED.reset(token)
+
+
 def _rollback():
+	if _FINALIZE_DEFERRED.get():
+		return
 	frappe.db.rollback()
 
 
 def _commit():
+	if _FINALIZE_DEFERRED.get():
+		return
 	frappe.db.commit()
 
 
@@ -843,6 +1015,8 @@ def _flag_for_outcome(result, row, outcome):
 		_cpr_flag(entry, "zero_cod", f"{label}: zero-COD handled")
 	elif outcome == "zero_review":
 		_cpr_flag(entry, "zero_cod_review", f"{label}: zero-COD needs review")
+	elif outcome == "needs_review":
+		_cpr_flag(entry, "needs_review", f"{label}: settlement requires review")
 
 
 def _finalize_cpr(result, excluded_cprs):
@@ -1164,8 +1338,8 @@ def _settle_verified(config, order, invoice, row, result, dry_run):
 			config,
 			order,
 			invoice,
-			settled_on=row["cpr_date"] or row["delivered_on"],
-			cpr=row.get("cpr") or "",
+			settled_on=row["cpr_date"] or row.get("upfront_cpr_date") or row["delivered_on"],
+			cpr=row.get("cpr") or row.get("upfront_cpr") or "",
 			tracking=row["tracking"],
 			result=sub,
 			fee=row["fee"],
@@ -1208,6 +1382,167 @@ def _settle_verified(config, order, invoice, row, result, dry_run):
 	return "settled"
 
 
+def _payment_status_outcome(invoice):
+	"""Classify a non-open courier status only when the invoice agrees with it.
+
+	Returns ``(outcome, reason, detail)`` or ``None`` when the invoice is open
+	and may be settled. A status alone is not evidence: inconsistent or unknown
+	statuses are sent to review instead of being counted as already paid.
+	"""
+	status = str(invoice.get("custom_courier_payment_status") or "").strip()
+	if status in ("", PAYMENT_NOT_PAID):
+		return None
+	outstanding = flt(invoice.get("outstanding_amount"))
+	is_return = bool(flt(invoice.get("is_return")))
+	total = invoice.get("grand_total")
+	if status == PAYMENT_PAID:
+		if outstanding > MONEY_EPSILON:
+			return (
+				"needs_review",
+				f"invoice is marked Paid but still has outstanding {outstanding:.2f}",
+			)
+		if is_return:
+			return "needs_review", "a credit note is marked Paid as a delivery settlement"
+		return "already_paid", "invoice is marked Paid with no outstanding"
+	if status == PAYMENT_APPROX:
+		if outstanding > MONEY_EPSILON:
+			return (
+				"needs_review",
+				f"invoice is marked Paid (Approx) but still has outstanding {outstanding:.2f}",
+			)
+		if is_return:
+			return "needs_review", "a credit note is marked Paid (Approx)"
+		return "already_paid", "invoice retains its historical Paid (Approx) settlement"
+	if status == PAYMENT_NOT_DUE:
+		if outstanding > MONEY_EPSILON:
+			return (
+				"needs_review",
+				f"invoice is marked No Payment Due but still has outstanding {outstanding:.2f}",
+			)
+		if is_return:
+			return "needs_review", "a credit note is marked No Payment Due"
+		if total is not None and flt(total) > MONEY_EPSILON:
+			return (
+				"needs_review",
+				f"non-zero invoice {flt(total):.2f} is marked No Payment Due",
+			)
+		return "already_paid", "zero-value invoice is marked No Payment Due"
+	return "needs_review", f"unrecognized courier payment status {status!r}"
+
+
+def _process_row(config, order, row, result, dry_run, zero_handler):
+	"""Run the existing accounting path for one resolved CSV row.
+
+	Does not increment ``outcomes``; the outer reconcile loop records exactly
+	one outcome after the parcel handler returns. No commit/rollback is issued
+	when this runs under a parcel handler (the suppression context is entered
+	by the outer call).
+	"""
+	# Delivered zero-COD rows are handled before any unmatched/invoice gate.
+	if row["status"] == DELIVERED and flt(row["cod"]) == 0:
+		return _handle_zero(config, order, row, result, dry_run, zero_handler)
+
+	if not order:
+		result["unmatched"].append(
+			{
+				"line": row.get("line"),
+				"ref": row.get("ref"),
+				"tracking": row.get("tracking"),
+				"status": row.get("status"),
+			}
+		)
+		return "unmatched"
+
+	clash = tracking_conflict(row["tracking"], order["name"])
+	if clash:
+		result["duplicate_trackings"].append(
+			{
+				"line": row.get("line"),
+				"sales_order": order["name"],
+				"tracking": row["tracking"],
+				"also_used_by": clash,
+			}
+		)
+		return "duplicate_tracking"
+
+	if row["status"] == RETURNED:
+		return _handle_return(config, order, row, result, dry_run)
+
+	# Delivered, nonzero COD. Only a full COD may settle the invoice.
+	state, legs, cod = payment_state(row)
+	if state == "unpaid":
+		result["unpaid"] += 1
+		result["unpaid_rows"].append(
+			{
+				"line": row.get("line"),
+				"ref": row.get("ref"),
+				"tracking": row.get("tracking"),
+				"sales_order": order["name"],
+				"cod": cod,
+			}
+		)
+		return "unpaid"
+	if state == "partial":
+		result["partial"].append(
+			{
+				"line": row.get("line"),
+				"ref": row["ref"],
+				"tracking": row["tracking"],
+				"cod": cod,
+				"paid": round(legs, 2),
+				"short": round(cod - legs, 2),
+			}
+		)
+		return "partial"
+
+	try:
+		invoice_name = _invoice_for(order)
+	except Exception as exc:
+		_record_failure(result, config, order, row, "invoice", str(exc))
+		return "failed"
+	if not invoice_name:
+		result["no_invoice"].append(order["name"])
+		return "no_invoice"
+	try:
+		invoice = _invoice_doc(invoice_name)
+	except Exception as exc:
+		_record_failure(result, config, order, row, "invoice", str(exc), invoice_name)
+		return "failed"
+	if invoice.docstatus != 1:
+		result["invoice_not_submitted"].append(
+			{
+				"sales_order": order["name"],
+				"invoice": invoice_name,
+				"docstatus": invoice.docstatus,
+			}
+		)
+		return "invoice_not_submitted"
+
+	payment_issue = _payment_status_outcome(invoice)
+	if payment_issue:
+		outcome, reason = payment_issue
+		if outcome == "already_paid":
+			result["already_paid"] += 1
+		else:
+			result["needs_review"] += 1
+			result["needs_review_rows"].append(
+				{
+					"line": row.get("line"),
+					"ref": row.get("ref"),
+					"tracking": row.get("tracking"),
+					"sales_order": order["name"],
+					"invoice": invoice_name,
+					"reason": reason,
+				}
+			)
+		return outcome
+
+	outcome = _settle_verified(config, order, invoice, row, result, dry_run)
+	if outcome == "settled" and dry_run:
+		result["settled"] += 1
+	return outcome
+
+
 # ---------------------------------------------------------------------------
 # Reconciliation
 # ---------------------------------------------------------------------------
@@ -1215,7 +1550,7 @@ def reconcile_account_locked(account: str, path: str, dry_run: bool = True, from
 	from .tasks import run_locked
 
 	return run_locked(
-		"settle-log", account, lambda acc: reconcile(acc, path, dry_run=dry_run, from_date=from_date)
+		"settle", account, lambda acc: reconcile(acc, path, dry_run=dry_run, from_date=from_date)
 	)
 
 
@@ -1226,15 +1561,27 @@ def reconcile(
 	from_date: str = None,
 	zero_handler=None,
 	parsed_rows=None,
+	parcel_handler=None,
 ) -> dict:
 	"""Reconcile one Settlement Log CSV for one PostEx account.
 
 	``parsed_rows`` is an optional pre-validated snapshot from :func:`load_log`.
 	When supplied the file is not read again; the snapshot is validated and
-	never mutated. Every valid row gets exactly one entry in ``outcomes``.
+	never mutated. Every valid row gets exactly one entry in ``outcomes`` and
+	exactly one entry in ``parcel_rows``.
+
+	``parcel_handler`` is the production reconciliation boundary. For every
+	in-scope, supported and unambiguous row (including an unmatched zero-COD
+	row) it is called as
+	``handler(config, order, row, result, effective_dry_run, process)``.
+	Calling ``process()`` runs the legacy row accounting without recording an
+	outcome; the handler may instead return one of ``verified_covered``,
+	``needs_review``, ``excluded`` or ``historical_covered``. An apply without
+	a parcel handler is refused so the parcel-coverage safeguards cannot be
+	bypassed. Dry-run previews remain available without one.
 
 	Delivery rows whose COD is exactly zero are routed to ``zero_handler`` even
-	when no Sales Order matches. Without a handler they are placed in
+	when no Sales Order matches. Without a zero handler they are placed in
 	``zero_review`` and nothing is written.
 	"""
 	cutover = as_cutover_date(from_date)
@@ -1247,6 +1594,13 @@ def reconcile(
 
 	config_dry_run = bool(getattr(config, "dry_run", False))
 	effective_dry_run = requested_dry_run or config_dry_run
+	if parcel_handler is not None and not callable(parcel_handler):
+		raise TypeError("parcel_handler must be callable when supplied")
+	if not effective_dry_run and parcel_handler is None:
+		raise ValueError(
+			"parcel_handler is required for settlement apply; dry-run previews "
+			"remain available without one"
+		)
 	result = _base_result(
 		config.name, path, cutover, effective_dry_run, config_dry_run=config_dry_run
 	)
@@ -1272,10 +1626,18 @@ def reconcile(
 				if key:
 					excluded_cprs.add(key)
 
+	if parcel_handler is not None:
+		prepare = getattr(parcel_handler, "prepare", None)
+		if callable(prepare):
+			# Give the coverage store a chance to prefetch before the first row.
+			# A defensive copy keeps the caller from changing the loop roster.
+			prepare(config, list(in_scope))
+
 	for row in rows:
 		if row_before_cutover(row, cutover):
 			result["skipped_before_cutover"] += 1
-			_outcome(result, "skipped_before_cutover")
+			_outcome(result, "skipped_before_cutover", row)
+			_record_parcel_row(result, row, "skipped_before_cutover")
 			continue
 
 		if row["tracking"] in duplicate_input:
@@ -1288,7 +1650,8 @@ def reconcile(
 					"reason": "duplicate TRACKING_NUMBER in this file",
 				}
 			)
-			_outcome(result, "duplicate_row")
+			_outcome(result, "duplicate_row", row)
+			_record_parcel_row(result, row, "duplicate_row")
 			continue
 
 		if row["status"] not in (DELIVERED, RETURNED):
@@ -1300,7 +1663,8 @@ def reconcile(
 					"status": row.get("status"),
 				}
 			)
-			_outcome(result, "unsupported_status")
+			_outcome(result, "unsupported_status", row)
+			_record_parcel_row(result, row, "unsupported_status")
 			continue
 
 		_record_cpr_row(result, row)
@@ -1310,6 +1674,7 @@ def reconcile(
 		except Exception as exc:
 			_record_failure(result, config, None, row, "order_match", str(exc))
 			_outcome(result, "failed", row)
+			_record_parcel_row(result, row, "failed")
 			continue
 		order = resolved["order"]
 
@@ -1325,120 +1690,123 @@ def reconcile(
 				}
 			)
 			_outcome(result, "ambiguous", row)
+			_record_parcel_row(result, row, "ambiguous")
 			continue
 
-		# Delivered zero-COD rows are handled before any unmatched/invoice gate,
-		# but never for an ambiguous order match.
-		if row["status"] == DELIVERED and flt(row["cod"]) == 0:
-			outcome = _handle_zero(
+		if parcel_handler is None:
+			outcome = _process_row(
+				config, order, row, result, effective_dry_run, zero_handler
+			)
+			_outcome(result, outcome, row)
+			_record_parcel_row(result, row, outcome)
+			continue
+
+		process_calls = 0
+		process_outcome = None
+		process_raised = False
+		process_snapshot = None
+
+		def process():
+			nonlocal process_calls, process_outcome, process_raised, process_snapshot
+			if process_calls:
+				raise RuntimeError("parcel_handler process() may be called only once per row")
+			process_calls += 1
+			process_snapshot = _snapshot_process_result(result)
+			try:
+				with _defer_finalization():
+					value = _process_row(
+						config, order, row, result, effective_dry_run, zero_handler
+					)
+			except BaseException:
+				process_raised = True
+				raise
+			process_outcome = value
+			return value
+
+		counter_before = {
+			key: int(result.get(key, 0)) for key in HANDLER_SKIP_OUTCOMES
+		}
+		failure_before = len(result.get("failed") or [])
+		review_before = len(result.get("needs_review_rows") or [])
+		with _defer_finalization():
+			returned = parcel_handler(
+				config, order, row, result, effective_dry_run, process
+			)
+
+		if not isinstance(returned, str) or not returned:
+			raise ValueError("parcel_handler must return a non-empty outcome string")
+		if process_raised:
+			if returned not in ("failed", "needs_review"):
+				raise ValueError(
+					"parcel_handler must return 'failed' or 'needs_review' after "
+					"process() raised"
+				)
+		elif process_calls:
+			# A handler may keep the process result or downgrade it to review/
+			# failure after its own verification or commit failed. It may never
+			# turn a failure or review into success.
+			if process_outcome == "failed" and returned != "failed":
+				raise ValueError("parcel_handler cannot upgrade a failed process outcome")
+			if process_outcome == "needs_review" and returned not in (
+				"needs_review",
+				"failed",
+			):
+				raise ValueError("parcel_handler cannot upgrade a needs_review outcome")
+			if returned not in (process_outcome, "failed", "needs_review"):
+				raise ValueError(
+					f"parcel_handler changed process outcome {process_outcome!r} to {returned!r}"
+				)
+		elif returned not in HANDLER_NO_PROCESS_OUTCOMES:
+			raise ValueError(
+				f"parcel_handler returned {returned!r} without calling process()"
+			)
+
+		# If the handler rejected what process() tentatively succeeded at, undo
+		# its counters/lists; keep failure/review evidence for the audit trail.
+		if process_snapshot is not None and (
+			process_raised or returned != process_outcome
+		):
+			_restore_process_result(result, process_snapshot)
+
+		outcome = returned
+		if outcome == "failed" and len(result.get("failed") or []) == failure_before:
+			_record_failure(
+				result,
 				config,
 				order,
 				row,
-				result,
-				effective_dry_run,
-				zero_handler,
+				"parcel_handler",
+				"parcel handler failed before or after posting; see handler audit",
 			)
-			_outcome(result, outcome, row)
-			continue
-
-		if not order:
-			result["unmatched"].append(
+		if outcome == "needs_review" and not any(
+			isinstance(item, dict) and item.get("tracking") == row.get("tracking")
+			for item in (result.get("needs_review_rows") or [])[review_before:]
+		):
+			result["needs_review_rows"].append(
 				{
 					"line": row.get("line"),
 					"ref": row.get("ref"),
 					"tracking": row.get("tracking"),
-					"status": row.get("status"),
+					"sales_order": (order or {}).get("name"),
+					"invoice": None,
+					"reason": "parcel handler requires review",
 				}
 			)
-			_outcome(result, "unmatched", row)
-			continue
-
-		clash = tracking_conflict(row["tracking"], order["name"])
-		if clash:
-			result["duplicate_trackings"].append(
-				{
-					"line": row.get("line"),
-					"sales_order": order["name"],
-					"tracking": row["tracking"],
-					"also_used_by": clash,
-				}
-			)
-			_outcome(result, "duplicate_tracking", row)
-			continue
-
-		if row["status"] == RETURNED:
-			outcome = _handle_return(config, order, row, result, effective_dry_run)
-			_outcome(result, outcome, row)
-			continue
-
-		# Delivered, nonzero COD. Only a full COD may settle the invoice.
-		state, legs, cod = payment_state(row)
-		if state == "unpaid":
-			result["unpaid"] += 1
-			result["unpaid_rows"].append(
-				{
-					"line": row.get("line"),
-					"ref": row.get("ref"),
-					"tracking": row.get("tracking"),
-					"sales_order": order["name"],
-					"cod": cod,
-				}
-			)
-			_outcome(result, "unpaid", row)
-			continue
-		if state == "partial":
-			result["partial"].append(
-				{
-					"line": row.get("line"),
-					"ref": row["ref"],
-					"tracking": row["tracking"],
-					"cod": cod,
-					"paid": round(legs, 2),
-					"short": round(cod - legs, 2),
-				}
-			)
-			_outcome(result, "partial", row)
-			continue
-
-		try:
-			invoice_name = _invoice_for(order)
-		except Exception as exc:
-			_record_failure(result, config, order, row, "invoice", str(exc))
-			_outcome(result, "failed", row)
-			continue
-		if not invoice_name:
-			result["no_invoice"].append(order["name"])
-			_outcome(result, "no_invoice", row)
-			continue
-		try:
-			invoice = _invoice_doc(invoice_name)
-		except Exception as exc:
-			_record_failure(result, config, order, row, "invoice", str(exc), invoice_name)
-			_outcome(result, "failed", row)
-			continue
-		if invoice.docstatus != 1:
-			result["invoice_not_submitted"].append(
-				{
-					"sales_order": order["name"],
-					"invoice": invoice_name,
-					"docstatus": invoice.docstatus,
-				}
-			)
-			_outcome(result, "invoice_not_submitted", row)
-			continue
-
-		pay_status = invoice.get("custom_courier_payment_status") or ""
-		if pay_status == PAYMENT_PAID or pay_status not in ("", PAYMENT_NOT_PAID):
-			result["already_paid"] += 1
-			_outcome(result, "already_paid", row)
-			continue
-
-		outcome = _settle_verified(config, order, invoice, row, result, effective_dry_run)
-		if outcome == "settled" and effective_dry_run:
-			result["settled"] += 1
+		if (
+			outcome in HANDLER_SKIP_OUTCOMES
+			and int(result.get(outcome, 0)) == counter_before[outcome]
+		):
+			# Count a handler-only skip once; if the handler (or process) already
+			# incremented its own counter, keep that increment instead.
+			result[outcome] = counter_before[outcome] + 1
 		_outcome(result, outcome, row)
+		_record_parcel_row(result, row, outcome)
 
 	_finalize_cpr(result, excluded_cprs)
 	result["outcome_total"] = sum(result["outcomes"].values())
 	result["unaccounted_rows"] = result["rows"] - result["outcome_total"]
+	if len(result["parcel_rows"]) != len(rows):
+		raise RuntimeError(
+			f"parcel outcome count {len(result['parcel_rows'])} does not match {len(rows)} rows"
+		)
 	return result

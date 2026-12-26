@@ -4,6 +4,7 @@ from frappe.model.document import Document
 from frappe.utils import cint
 
 from postex_integration.config import ensure_single_default, validate_mapping
+from postex_integration.history_setup import HISTORY_INPUTS, HISTORY_METADATA
 
 
 class PostExAccount(Document):
@@ -13,6 +14,7 @@ class PostExAccount(Document):
 		ensure_single_default(self)
 		validate_mapping(self)
 		self.validate_auto_booking_policy()
+		self.validate_historical_baseline()
 		self.validate_warnings()
 
 	def on_update(self):
@@ -88,6 +90,54 @@ class PostExAccount(Document):
 				indicator="orange",
 				alert=True,
 			)
+
+	def validate_historical_baseline(self):
+		"""Only the preview/confirm service may advance or rewrite baseline metadata.
+
+		A saved Previewed baseline is invalidated when an input changes; a
+		Confirmed baseline is immutable.  Unrelated edits to the account do not
+		erase a preview or confirmation.  Frappe fields are read-only on the form
+		but that alone is not an API boundary.
+		"""
+		if getattr(self.flags, "postex_history_setup", False):
+			return
+		if not str(self.get("historical_baseline_method") or "").strip():
+			self.set("historical_baseline_method", "Matched Journal Entry")
+		before = self.get_doc_before_save()
+		if not before:
+			self.set("historical_status", "Not Set")
+			for fieldname in HISTORY_METADATA:
+				if fieldname == "historical_status":
+					continue
+				self.set(fieldname, 0 if fieldname in ("historical_parcel_count", "historical_amount") else None)
+			return
+		if str(before.get("historical_status") or "") == "Confirmed":
+			for fieldname in HISTORY_INPUTS:
+				if str(before.get(fieldname) or "") != str(self.get(fieldname) or ""):
+					frappe.throw(
+						_(
+							"Confirmed historical coverage is immutable. "
+							"Its source, cutoff, Journal Entry or method cannot be changed."
+						)
+					)
+			for fieldname in HISTORY_METADATA:
+				self.set(fieldname, before.get(fieldname))
+			return
+		changed = any(
+			str(before.get(fieldname) or "") != str(self.get(fieldname) or "")
+			for fieldname in HISTORY_INPUTS
+		)
+		if changed:
+			self.set("historical_status", "Not Set")
+			for fieldname in HISTORY_METADATA:
+				if fieldname == "historical_status":
+					continue
+				self.set(fieldname, 0 if fieldname in ("historical_parcel_count", "historical_amount") else None)
+			return
+		# Metadata is server-owned; preserve it even if a direct API caller tries
+		# to submit a fabricated Confirmed state along with another edit.
+		for fieldname in HISTORY_METADATA:
+			self.set(fieldname, before.get(fieldname))
 
 	def validate_warnings(self):
 		if self.enabled and not self.is_default and not self._company_has_default():

@@ -3,6 +3,7 @@
 frappe.ui.form.on("PostEx Account", {
 	refresh(frm) {
 		set_mapping_queries(frm);
+		configure_historical_setup(frm);
 		if (frm.is_new()) {
 			return;
 		}
@@ -154,7 +155,146 @@ frappe.ui.form.on("PostEx Account", {
 	company(frm) {
 		set_mapping_queries(frm);
 	},
+
+	historical_baseline_method(frm) {
+		const method = frm.doc.historical_baseline_method;
+		if (method === "No prior history") {
+			frm.set_value("historical_file", "");
+			frm.set_value("historical_journal_entry", "");
+			frm.set_value("historical_acknowledge_unresolved", 0);
+		} else if (method === "Unresolved cutoff") {
+			frm.set_value("historical_journal_entry", "");
+		} else {
+			frm.set_value("historical_acknowledge_unresolved", 0);
+		}
+		configure_historical_setup(frm);
+	},
 });
+
+const POSTEX_HISTORY_INPUTS = [
+	"historical_file",
+	"historical_cutoff",
+	"historical_journal_entry",
+	"historical_baseline_method",
+	"historical_acknowledge_unresolved",
+];
+
+function configure_historical_setup(frm) {
+	const confirmed = frm.doc.historical_status === "Confirmed";
+	POSTEX_HISTORY_INPUTS.forEach((fieldname) => {
+		frm.set_df_property(fieldname, "read_only", confirmed ? 1 : 0);
+	});
+	if (frm.is_new()) return;
+	if (confirmed) return;
+
+	const group = __("Historical Coverage");
+	frm.add_custom_button(__("Preview historical coverage"), () => preview_history(frm), group);
+	if (frm.doc.historical_status === "Previewed" && frm.doc.historical_digest) {
+		frm
+			.add_custom_button(__("Confirm historical coverage"), () => confirm_history(frm), group)
+			.addClass("btn-primary");
+	}
+}
+
+async function save_account_before_history(frm) {
+	if (!frm.is_new() && !frm.is_dirty()) return true;
+	try {
+		await frm.save();
+	} catch (e) {
+		return false;
+	}
+	return !frm.is_new() && !frm.is_dirty();
+}
+
+function preview_history(frm) {
+	const method = frm.doc.historical_baseline_method;
+	if (method === "Unresolved cutoff" && !cint(frm.doc.historical_acknowledge_unresolved)) {
+		frappe.msgprint({
+			title: __("Historical cutoff acknowledgement required"),
+			message: __(
+				"Tick 'Confirm old returns remain unresolved' before previewing this method."
+			),
+			indicator: "orange",
+		});
+		return;
+	}
+	const proceed = () => {
+		save_account_before_history(frm).then((ok) => {
+			if (!ok) return;
+			frappe.call({
+				method: "postex_integration.history_setup.preview",
+				args: { name: frm.doc.name },
+				freeze: true,
+				freeze_message: __("Checking historical evidence..."),
+				callback: (r) => {
+					if (r.exc || !r.message) return;
+					const res = r.message || {};
+					frappe.show_alert({
+						message: res.summary || __("Historical preview ready."),
+						indicator: res.status === "Previewed" ? "blue" : "orange",
+					});
+					frm.reload_doc();
+				},
+			});
+		});
+	};
+	if (method === "Unresolved cutoff") {
+		frappe.confirm(
+			__(
+				"Preview an unresolved cutoff? No historical parcel records will be created, and old returns through the cutoff date will remain blocked from automatic posting."
+			),
+			proceed
+		);
+	} else if (method === "No prior history") {
+		frappe.confirm(
+			__(
+				"Preview this account as having no prior PostEx history? Do not choose this if the account has older settlements to reconcile."
+			),
+			proceed
+		);
+	} else {
+		proceed();
+	}
+}
+
+function confirm_history(frm) {
+	if (frm.is_dirty()) {
+		frappe.msgprint({
+			title: __("Save or re-preview first"),
+			message: __("Preview the current historical inputs before confirming."),
+			indicator: "orange",
+		});
+		return;
+	}
+	const count = cint(frm.doc.historical_parcel_count || 0);
+	const unresolved = frm.doc.historical_baseline_method === "Unresolved cutoff";
+	const no_history = frm.doc.historical_baseline_method === "No prior history";
+	const warning = unresolved
+		? __("This confirms the cutoff only. No historical records are created and old returns through the cutoff can never post automatically.")
+		: no_history
+		? __("This records an empty historical baseline for a new account. No parcel records are created.")
+		: __("This creates {0} permanent Historical return record(s) tied to Journal Entry {1}. No accounting documents are posted.", [
+				count,
+				frm.doc.historical_journal_entry || "-",
+		  ]);
+	frappe.confirm(warning, () => {
+		frappe.call({
+			method: "postex_integration.history_setup.confirm",
+			args: { name: frm.doc.name, digest: frm.doc.historical_digest },
+			freeze: true,
+			freeze_message: __("Confirming historical coverage..."),
+			callback: (r) => {
+				if (r.exc || !r.message) return;
+				const res = r.message || {};
+				frappe.show_alert({
+					message: res.summary || __("Historical coverage confirmed."),
+					indicator: "green",
+				});
+				frm.reload_doc();
+			},
+		});
+	});
+}
 
 function set_mapping_queries(frm) {
 	if (!frm.fields_dict.mapping) return;

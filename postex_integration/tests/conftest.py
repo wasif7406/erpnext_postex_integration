@@ -65,3 +65,10 @@ except ModuleNotFoundError as exc:
 	utils.add_days = lambda value, n: getdate(value) + timedelta(days=n)
 	utils.date_diff = lambda a, b: (getdate(a) - getdate(b)).days
 	utils.get_datetime = lambda value: datetime.fromisoformat(str(value))
+	model = frappe.model = module('frappe.model')
+	document = model.document = module('frappe.model.document')
+
+	class Document:
+		pass
+
+	document.Document = Document

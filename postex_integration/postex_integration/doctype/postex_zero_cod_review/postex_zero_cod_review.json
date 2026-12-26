@@ -1,7 +1,7 @@
 {
  "actions": [],
  "creation": "2026-12-26 09:44:10.000000",
- "description": "One zero-COD delivery found by Check, awaiting an explicit Add or Skip decision.",
+ "description": "One zero-COD delivery found by Check, awaiting an explicit Add, Skip or Exclude decision.",
  "doctype": "DocType",
  "editable_grid": 1,
  "engine": "InnoDB",
@@ -12,6 +12,7 @@
   "sales_order",
   "fee",
   "decision",
+  "reason",
   "customer",
   "item_code",
   "qty",
@@ -68,7 +69,14 @@
    "fieldtype": "Select",
    "in_list_view": 1,
    "label": "Decision",
-   "options": "\nAdd\nSkip"
+   "options": "\nAdd\nSkip\nExclude",
+   "description": "Add books the missing fee or requested replacement, Skip leaves it untouched for this check, and Exclude needs a reason and records it as permanently excluded from settlement posting."
+  },
+  {
+   "fieldname": "reason",
+   "fieldtype": "Small Text",
+   "label": "Exclude reason",
+   "depends_on": "eval:doc.decision == 'Exclude'"
   },
   {
    "fieldname": "customer",

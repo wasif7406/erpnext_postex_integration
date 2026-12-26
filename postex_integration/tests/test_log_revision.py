@@ -11,7 +11,16 @@ from unittest.mock import patch
 import frappe
 
 from postex_integration import settlement_log
-from postex_integration.constants import PAYMENT_PAID
+from postex_integration.constants import (
+	PAYMENT_APPROX,
+	PAYMENT_NOT_DUE,
+	PAYMENT_PAID,
+)
+
+
+def passthrough(config, order, row, result, dry_run, process):
+	"""Legacy-path test handler: run the accounting closure and return its outcome."""
+	return process()
 
 HEADER = [
 	"ORDER_REF_NUMBER",
@@ -190,6 +199,7 @@ class ReconcileBase(unittest.TestCase):
 			item.stop()
 
 	def reconcile(self, rows, **kwargs):
+		kwargs.setdefault("parcel_handler", passthrough)
 		with patch.object(settlement_log, "_resolve_order", return_value={"order": None, "ambiguous": False, "reason": "", "candidates": []}) as resolve, patch.object(
 			settlement_log, "tracking_conflict", return_value=None
 		):
@@ -288,17 +298,18 @@ class TestReconcileOutcomes(ReconcileBase):
 			result = settlement_log.reconcile(
 				"PEX-ACC-1",
 				parsed_rows=[parsed_row(cod=0, reserve=0)],
-				dry_run=False,
+				dry_run=False, parcel_handler=passthrough,
 				zero_handler=handler,
 			)
 		self.assertEqual(result["outcomes"]["nothing_due"], 1)
 		self.assertEqual(result["nothing_due"], 1)
 		self.assertEqual(result["zero_review"], [])
 		self.assertEqual(result["failed"], [])
-		self.assertEqual(self.db.commits, 1)
+		# The parcel handler owns the transaction boundary.
+		self.assertEqual(self.db.commits, 0)
 		self.assertEqual(self.db.rollbacks, 0)
 
-	def test_zero_handler_exception_rolls_back_and_records_one_failure(self):
+	def test_zero_handler_exception_is_visible_and_records_one_failure(self):
 		def handler(config, matched, row, result, dry_run):
 			result["nothing_due"] += 1
 			raise RuntimeError("replacement stock mapping missing")
@@ -307,14 +318,15 @@ class TestReconcileOutcomes(ReconcileBase):
 			result = settlement_log.reconcile(
 				"PEX-ACC-1",
 				parsed_rows=[parsed_row(cod=0, reserve=0)],
-				dry_run=False,
+				dry_run=False, parcel_handler=passthrough,
 				zero_handler=handler,
 			)
 		self.assertEqual(result["outcomes"]["failed"], 1)
 		self.assertEqual(result["nothing_due"], 0)
 		self.assertEqual(len(result["failed"]), 1)
 		self.assertEqual(result["failed"][0]["step"], "zero_handler")
-		self.assertEqual(self.db.rollbacks, 1)
+		# process() suppression leaves rollback/commit to the parcel handler.
+		self.assertEqual(self.db.rollbacks, 0)
 		self.assertEqual(self.db.commits, 0)
 
 	def test_zero_handler_own_failure_not_duplicated(self):
@@ -324,7 +336,7 @@ class TestReconcileOutcomes(ReconcileBase):
 
 		with patch.object(settlement_log, "_resolve_order", return_value={"order": None, "ambiguous": False, "reason": "", "candidates": []}):
 			result = settlement_log.reconcile(
-				"PEX-ACC-1", parsed_rows=[parsed_row(cod=0, reserve=0)], dry_run=False, zero_handler=handler
+				"PEX-ACC-1", parsed_rows=[parsed_row(cod=0, reserve=0)], dry_run=False, parcel_handler=passthrough, zero_handler=handler
 			)
 		self.assertEqual(len(result["failed"]), 1)
 		self.assertEqual(result["outcomes"]["failed"], 1)
@@ -340,7 +352,7 @@ class TestReconcileOutcomes(ReconcileBase):
 		self.config.dry_run = True
 		with patch.object(settlement_log, "_resolve_order", return_value={"order": None, "ambiguous": False, "reason": "", "candidates": []}):
 			result = settlement_log.reconcile(
-				"PEX-ACC-1", parsed_rows=[parsed_row(cod=0, reserve=0)], dry_run=False, zero_handler=handler
+				"PEX-ACC-1", parsed_rows=[parsed_row(cod=0, reserve=0)], dry_run=False, parcel_handler=passthrough, zero_handler=handler
 			)
 		self.assertEqual(seen, [True])
 		self.assertTrue(result["dry_run"])
@@ -358,6 +370,10 @@ class TestReconcileOutcomes(ReconcileBase):
 		self.assertEqual(result["outcomes"]["unsupported_status"], 1)
 		self.assertEqual(result["outcome_total"], 3)
 		self.assertEqual(result["unaccounted_rows"], 0)
+		self.assertEqual(
+			[row["outcome"] for row in result["parcel_rows"]],
+			["duplicate_row", "duplicate_row", "unsupported_status"],
+		)
 
 	def test_ambiguous_match_never_books_first_candidate(self):
 		ambiguous = {
@@ -369,7 +385,7 @@ class TestReconcileOutcomes(ReconcileBase):
 		with patch.object(settlement_log, "_resolve_order", return_value=ambiguous), patch.object(
 			settlement_log, "_settle_verified", side_effect=AssertionError("must not book")
 		):
-			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=False)
+			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=False, parcel_handler=passthrough)
 		self.assertEqual(result["outcomes"]["ambiguous"], 1)
 		self.assertEqual(len(result["ambiguous_matches"]), 1)
 		self.assertEqual(result["settled"], 0)
@@ -384,15 +400,15 @@ class TestReconcileOutcomes(ReconcileBase):
 			"settle_order",
 			side_effect=RuntimeError("charges failed"),
 		):
-			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=False)
+			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=False, parcel_handler=passthrough)
 		self.assertEqual(result["outcomes"]["failed"], 1)
 		self.assertEqual(result["settled"], 0)
 		self.assertEqual(len(result["failed"]), 1)
 		self.assertEqual(result["payments"], [])
-		# settlement.py owns its savepoint rollback; the CSV commits the order's
-		# recorded failure state so it is visible without counting a success.
+		# The parcel handler owns the transaction; process() suppresses both
+		# legacy commit and rollback while it runs.
 		self.assertEqual(self.db.rollbacks, 0)
-		self.assertEqual(self.db.commits, 1)
+		self.assertEqual(self.db.commits, 0)
 
 	def test_posting_verification_exception_wins_over_partial_payments_list(self):
 		matched = order()
@@ -407,7 +423,7 @@ class TestReconcileOutcomes(ReconcileBase):
 		), patch.object(settlement_log, "_invoice_doc", return_value=inv), patch.object(
 			settlement_log, "settle_order", side_effect=fail_after_payment
 		):
-			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=False)
+			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=False, parcel_handler=passthrough)
 		self.assertEqual(result["outcomes"]["failed"], 1)
 		self.assertEqual(result["settled"], 0)
 		self.assertEqual(result["payments"], [])
@@ -426,7 +442,7 @@ class TestReconcileOutcomes(ReconcileBase):
 			result = settlement_log.reconcile(
 				"PEX-ACC-1",
 				parsed_rows=[parsed_row(cod=0, reserve=0)],
-				dry_run=False,
+				dry_run=False, parcel_handler=passthrough,
 				zero_handler=lambda *a: (_ for _ in ()).throw(AssertionError("must not call callback")),
 			)
 		self.assertEqual(result["outcomes"]["ambiguous"], 1)
@@ -452,7 +468,7 @@ class TestReconcileOutcomes(ReconcileBase):
 		), patch.object(settlement_log, "_invoice_doc", return_value=inv), patch.object(
 			settlement_log, "settle_order", side_effect=fake_settle
 		):
-			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=False)
+			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=False, parcel_handler=passthrough)
 		self.assertEqual(result["outcomes"]["settled"], 1)
 		self.assertEqual(result["settled"], 1)
 		self.assertEqual(result["payments"], ["PE-1"])
@@ -468,7 +484,7 @@ class TestReconcileOutcomes(ReconcileBase):
 		), patch.object(settlement_log, "_invoice_doc", return_value=inv), patch.object(
 			settlement_log, "settle_order", side_effect=AssertionError("must not write")
 		):
-			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=False)
+			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=False, parcel_handler=passthrough)
 		self.assertTrue(result["dry_run"])
 		self.assertTrue(result["config_dry_run"])
 		self.assertEqual(result["outcomes"]["settled"], 1)
@@ -483,12 +499,308 @@ class TestReconcileOutcomes(ReconcileBase):
 		), patch.object(settlement_log, "booked_return_cost", return_value=(0.0, None)), patch.object(
 			settlement_log, "_return_entry_issue", return_value="journal entry is not submitted"
 		):
-			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[row], dry_run=False)
+			result = settlement_log.reconcile("PEX-ACC-1", parsed_rows=[row], dry_run=False, parcel_handler=passthrough)
 		self.assertEqual(result["outcomes"]["failed"], 1)
 		self.assertEqual(result["return_already_booked"], 0)
 		self.assertEqual(result["return_charges"], 0)
 		self.assertEqual(len(result["return_link_issues"]), 1)
 		self.assertEqual(len(result["failed"]), 1)
+
+
+class TestParcelHandler(ReconcileBase):
+	def test_apply_without_handler_is_refused_but_dry_preview_works(self):
+		with self.assertRaisesRegex(ValueError, "parcel_handler"):
+			settlement_log.reconcile(
+				"PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=False
+			)
+		with patch.object(
+			settlement_log,
+			"_resolve_order",
+			return_value={"order": None, "ambiguous": False, "reason": "", "candidates": []},
+		):
+			preview = settlement_log.reconcile(
+				"PEX-ACC-1", parsed_rows=[parsed_row()], dry_run=True
+			)
+		self.assertEqual(preview["outcomes"]["unmatched"], 1)
+		self.assertEqual(preview["unaccounted_rows"], 0)
+
+	def test_prepare_receives_in_scope_and_every_row_is_audited(self):
+		seen = {"prepared": None, "called": []}
+
+		class Handler:
+			def prepare(self, config, in_scope):
+				seen["prepared"] = [row["tracking"] for row in in_scope]
+
+			def __call__(self, config, order, row, result, dry_run, process):
+				seen["called"].append(row["tracking"])
+				return process()
+
+		rows = [
+			parsed_row(
+				ref="OLD",
+				tracking="100",
+				cpr="CPR-OLD",
+				reserve_cpr="CPR-OLD",
+				cpr_date="2026-10-01",
+				delivered_on="2026-09-30",
+			),
+			parsed_row(
+				ref="NEW",
+				tracking="200",
+				cpr="CPR-NEW",
+				reserve_cpr="CPR-NEW",
+				cpr_date="2026-12-01",
+			),
+		]
+		result, _ = self.reconcile(
+			rows, from_date="2026-11-20", parcel_handler=Handler()
+		)
+		self.assertEqual(seen["prepared"], ["200"])
+		self.assertEqual(seen["called"], ["200"])
+		self.assertEqual(len(result["parcel_rows"]), 2)
+		self.assertEqual(
+			{row["tracking"]: row["outcome"] for row in result["parcel_rows"]},
+			{"100": "skipped_before_cutover", "200": "unmatched"},
+		)
+		for row in result["parcel_rows"]:
+			self.assertEqual(
+				set(row), {"line", "tracking", "order_ref", "outcome", "reason"}
+			)
+			self.assertTrue(row["reason"])
+
+	def test_handler_skip_outcomes_have_counters_and_only_review_flags_cpr(self):
+		for outcome in sorted(settlement_log.HANDLER_SKIP_OUTCOMES):
+			with self.subTest(outcome=outcome):
+				def handler(config, order, row, result, dry_run, process, outcome=outcome):
+					return outcome
+
+				with patch.object(
+					settlement_log, "_process_row", side_effect=AssertionError("must not run")
+				):
+					result, _ = self.reconcile(
+						[parsed_row()], parcel_handler=handler
+					)
+				self.assertEqual(result["outcomes"][outcome], 1)
+				self.assertEqual(result[outcome], 1)
+				self.assertEqual(result["outcome_total"], 1)
+				self.assertEqual(result["unaccounted_rows"], 0)
+				self.assertEqual(result["parcel_rows"][0]["outcome"], outcome)
+				flags = result["cpr_breakdown"]["CPR-1"]["flags"]
+				if outcome == "needs_review":
+					self.assertIn("needs_review", flags)
+					self.assertEqual(len(result["needs_review_rows"]), 1)
+				else:
+					self.assertNotIn(outcome, flags)
+					self.assertNotIn("needs_review", flags)
+
+	def test_handler_can_downgrade_process_success_to_needs_review(self):
+		matched = order()
+		inv = invoice()
+
+		def fake_settle(config, so, si, row, result, dry_run):
+			result["settled"] += 1
+			result["charges_entries"].append("JE-1")
+			result["payments"].append("PE-1")
+			return "settled"
+
+		def handler(config, order, row, result, dry_run, process):
+			self.assertEqual(process(), "settled")
+			result["needs_review_rows"].append(
+				{"tracking": row["tracking"], "reason": "commit verification failed"}
+			)
+			return "needs_review"
+
+		with patch.object(settlement_log, "_resolve_order", return_value={"order": matched, "ambiguous": False, "reason": "", "candidates": []}), patch.object(
+			settlement_log, "tracking_conflict", return_value=None
+		), patch.object(settlement_log, "_invoice_doc", return_value=inv), patch.object(
+			settlement_log, "_settle_verified", side_effect=fake_settle
+		):
+			result = settlement_log.reconcile(
+				"PEX-ACC-1",
+				parsed_rows=[parsed_row()],
+				dry_run=False,
+				parcel_handler=handler,
+			)
+		self.assertEqual(result["outcomes"]["needs_review"], 1)
+		self.assertEqual(result["settled"], 0)
+		self.assertEqual(result["charges_entries"], [])
+		self.assertEqual(result["payments"], [])
+		self.assertEqual(result["needs_review"], 1)
+		self.assertEqual(result["needs_review_rows"][0]["reason"], "commit verification failed")
+		self.assertEqual(result["parcel_rows"][0]["outcome"], "needs_review")
+
+	def test_handler_downgrade_to_failed_restores_success_and_adds_failure(self):
+		matched = order()
+		inv = invoice()
+
+		def fake_settle(config, so, si, row, result, dry_run):
+			result["settled"] += 1
+			result["payments"].append("PE-1")
+			return "settled"
+
+		def handler(config, order, row, result, dry_run, process):
+			self.assertEqual(process(), "settled")
+			return "failed"
+
+		with patch.object(settlement_log, "_resolve_order", return_value={"order": matched, "ambiguous": False, "reason": "", "candidates": []}), patch.object(
+			settlement_log, "tracking_conflict", return_value=None
+		), patch.object(settlement_log, "_invoice_doc", return_value=inv), patch.object(
+			settlement_log, "_settle_verified", side_effect=fake_settle
+		):
+			result = settlement_log.reconcile(
+				"PEX-ACC-1",
+				parsed_rows=[parsed_row()],
+				dry_run=False,
+				parcel_handler=handler,
+			)
+		self.assertEqual(result["outcomes"]["failed"], 1)
+		self.assertEqual(result["settled"], 0)
+		self.assertEqual(result["payments"], [])
+		self.assertEqual(len(result["failed"]), 1)
+		self.assertEqual(result["failed"][0]["step"], "parcel_handler")
+		self.assertEqual(result["parcel_rows"][0]["outcome"], "failed")
+
+	def test_handler_can_fail_before_process_on_db_error(self):
+		# No-process handler that records its own failure, as for a prefetch DB error.
+		def failed_handler(config, order, row, result, dry_run, process):
+			result["failed"].append(
+				{"tracking": row["tracking"], "step": "coverage_lookup", "error": "DB unavailable"}
+			)
+			return "failed"
+
+		result, _ = self.reconcile([parsed_row()], parcel_handler=failed_handler)
+		self.assertEqual(result["outcomes"]["failed"], 1)
+		self.assertEqual(len(result["failed"]), 1)
+		self.assertEqual(result["failed"][0]["step"], "coverage_lookup")
+		self.assertEqual(result["parcel_rows"][0]["reason"], "DB unavailable")
+
+	def test_process_exception_is_visible_to_handler(self):
+		matched = order()
+		inv = invoice()
+		seen = []
+
+		def boom(*args, **kwargs):
+			raise RuntimeError("db unavailable")
+
+		def handler(config, order, row, result, dry_run, process):
+			try:
+				process()
+			except RuntimeError as exc:
+				seen.append(str(exc))
+				result["needs_review_rows"].append(
+					{"tracking": row["tracking"], "reason": "posting interrupted: db unavailable"}
+				)
+				return "needs_review"
+			return "settled"
+
+		with patch.object(settlement_log, "_resolve_order", return_value={"order": matched, "ambiguous": False, "reason": "", "candidates": []}), patch.object(
+			settlement_log, "tracking_conflict", return_value=None
+		), patch.object(settlement_log, "_invoice_doc", return_value=inv), patch.object(
+			settlement_log, "_settle_verified", side_effect=boom
+		):
+			result = settlement_log.reconcile(
+				"PEX-ACC-1",
+				parsed_rows=[parsed_row()],
+				dry_run=False,
+				parcel_handler=handler,
+			)
+		self.assertEqual(seen, ["db unavailable"])
+		self.assertEqual(result["outcomes"]["needs_review"], 1)
+		self.assertEqual(result["needs_review"], 1)
+		self.assertEqual(
+			result["needs_review_rows"][0]["reason"],
+			"posting interrupted: db unavailable",
+		)
+
+	def test_handler_contract_rejects_claimed_success_without_process(self):
+		def handler(config, order, row, result, dry_run, process):
+			return "settled"
+
+		with self.assertRaisesRegex(ValueError, "without calling process"):
+			self.reconcile([parsed_row()], parcel_handler=handler)
+
+	def test_double_process_call_is_refused(self):
+		seen = []
+
+		def handler(config, order, row, result, dry_run, process):
+			process()
+			try:
+				process()
+			except RuntimeError as exc:
+				seen.append(str(exc))
+			return "unmatched"
+
+		self.reconcile([parsed_row()], parcel_handler=handler)
+		self.assertIn("only once", seen[0])
+
+
+class TestPaymentStatusGuard(ReconcileBase):
+	def process_invoice(self, inv):
+		matched = order()
+		with patch.object(settlement_log, "_resolve_order", return_value={"order": matched, "ambiguous": False, "reason": "", "candidates": []}), patch.object(
+			settlement_log, "tracking_conflict", return_value=None
+		), patch.object(settlement_log, "_invoice_doc", return_value=inv), patch.object(
+			settlement_log,
+			"_settle_verified",
+			side_effect=AssertionError("must not settle a closed or inconsistent invoice"),
+		):
+			return settlement_log.reconcile(
+				"PEX-ACC-1",
+				parsed_rows=[parsed_row()],
+				dry_run=False,
+				parcel_handler=passthrough,
+			)
+
+	def test_paid_flag_with_outstanding_is_review_not_already_paid(self):
+		result = self.process_invoice(
+			invoice(custom_courier_payment_status=PAYMENT_PAID, outstanding_amount=100)
+		)
+		self.assertEqual(result["outcomes"]["needs_review"], 1)
+		self.assertEqual(result["already_paid"], 0)
+		self.assertIn("still has outstanding", result["needs_review_rows"][0]["reason"])
+		self.assertIn("still has outstanding", result["parcel_rows"][0]["reason"])
+		self.assertIn("needs_review", result["cpr_breakdown"]["CPR-1"]["flags"])
+
+	def test_paid_flag_with_zero_outstanding_is_already_paid(self):
+		result = self.process_invoice(
+			invoice(custom_courier_payment_status=PAYMENT_PAID, outstanding_amount=0)
+		)
+		self.assertEqual(result["outcomes"]["already_paid"], 1)
+		self.assertEqual(result["already_paid"], 1)
+		self.assertEqual(result["needs_review"], 0)
+
+	def test_known_nonopen_statuses_require_consistency(self):
+		approx = self.process_invoice(
+			invoice(
+				custom_courier_payment_status=PAYMENT_APPROX,
+				outstanding_amount=0,
+			)
+		)
+		self.assertEqual(approx["outcomes"]["already_paid"], 1)
+		not_due_nonzero = self.process_invoice(
+			invoice(
+				custom_courier_payment_status=PAYMENT_NOT_DUE,
+				outstanding_amount=0,
+				grand_total=100,
+			)
+		)
+		self.assertEqual(not_due_nonzero["outcomes"]["needs_review"], 1)
+		self.assertIn("non-zero invoice", not_due_nonzero["needs_review_rows"][0]["reason"])
+		not_due_zero = self.process_invoice(
+			invoice(
+				custom_courier_payment_status=PAYMENT_NOT_DUE,
+				outstanding_amount=0,
+				grand_total=0,
+			)
+		)
+		self.assertEqual(not_due_zero["outcomes"]["already_paid"], 1)
+
+	def test_unknown_status_is_review_even_with_zero_outstanding(self):
+		result = self.process_invoice(
+			invoice(custom_courier_payment_status="Something Paid", outstanding_amount=0)
+		)
+		self.assertEqual(result["outcomes"]["needs_review"], 1)
+		self.assertIn("unrecognized", result["needs_review_rows"][0]["reason"])
 
 
 class TestOrderResolution(unittest.TestCase):

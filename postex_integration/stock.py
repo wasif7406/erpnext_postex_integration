@@ -408,17 +408,17 @@ def _fail(result, sales_order, step, message, reference=None):
 	)
 
 
-def _claim_field(doctype, name, fieldname, value) -> bool:
+def _claim_field(doctype, name, fieldname, value, commit=True) -> bool:
 	"""Atomically claim a link field for our document (see `utils.claim_field`).
 
 	Only an empty field accepts the value, so when two runs create the same
 	document only one keeps it; the loser is cancelled by the caller with its
 	stock/GL effect reversed.
 	"""
-	return claim_field(doctype, name, fieldname, value)
+	return claim_field(doctype, name, fieldname, value, commit=commit)
 
 
-def _cancel_and_drop(doc):
+def _cancel_and_drop(doc, commit=True):
 	try:
 		doc.flags.ignore_permissions = True
 		doc.cancel()
@@ -426,7 +426,8 @@ def _cancel_and_drop(doc):
 		pass
 	try:
 		frappe.delete_doc(doc.doctype, doc.name, force=True, ignore_permissions=True)
-		frappe.db.commit()
+		if commit:
+			frappe.db.commit()
 	except Exception:
 		log_error(
 			"PostEx: could not remove duplicate document",
@@ -817,6 +818,7 @@ def _process_returns(config, result, limit):
 			clear_failures(so.name)
 			frappe.db.commit()
 		except Exception as exc:
+			frappe.db.rollback()
 			log_error("PostEx return transfer failed", f"{order.name}: {exc}", "Sales Order", order.name)
 			_fail(result, order.name, "return", str(exc)[:120], order.get("custom_postex_tracking_number"))
 
@@ -839,16 +841,42 @@ def _book_return_charges(config, so, result):
 	if total <= 0 and not so.get("custom_postex_return_charges_entry"):
 		result.setdefault("return_cost_missing", []).append(so.name)
 		return
-	_book_courier_cost(
-		config,
-		so,
-		total,
-		"custom_postex_return_charges_entry",
-		"return_charges",
-		"PostEx return charges (delivery + reversal)",
-		"return",
-		result,
-	)
+	from .parcel_events import posting
+
+	row = {
+		"tracking": so.get("custom_postex_tracking_number"),
+		"ref": so.get("po_no") or so.get("shopify_order_number") or "",
+		"status": "Return",
+		"cod": None,
+		"fee": flt(so.get("custom_postex_delivery_fee")) + flt(so.get("custom_postex_reversal_fee")),
+		"gst": flt(so.get("custom_postex_delivery_tax")) + flt(so.get("custom_postex_reversal_tax")),
+		"itwh": None,
+		"stwh": None,
+		"cpr": "",
+		"cpr_date": "",
+		"delivered_on": str(so.get("custom_postex_delivered_on") or nowdate())[:10],
+	}
+	sizes = {key: len(result.get(key) or []) for key in ("return_charges", "failed")}
+	try:
+		with posting(config, so, row, "Return", source="Stock") as event:
+			if not event.covered:
+				_book_courier_cost(
+					config,
+					so,
+					total,
+					"custom_postex_return_charges_entry",
+					"return_charges",
+					"PostEx return charges (delivery + reversal)",
+					"return",
+					result,
+				)
+				if len(result.get("failed") or []) == sizes["failed"]:
+					event.finish()
+	except Exception:
+		for key, size in sizes.items():
+			if key in result and isinstance(result[key], list):
+				del result[key][size:]
+		raise
 
 
 def _book_courier_cost(config, so, total, guard_field, bucket, label, step, result):
@@ -873,7 +901,7 @@ def _book_courier_cost(config, so, total, guard_field, bucket, label, step, resu
 	if remaining <= 0:
 		# Everything is already on the ledger: only record where to find it.
 		if booked_entry:
-			_claim_field("Sales Order", so.name, guard_field, booked_entry)
+			_claim_field("Sales Order", so.name, guard_field, booked_entry, commit=False)
 		return
 
 	je = frappe.get_doc(
@@ -899,8 +927,8 @@ def _book_courier_cost(config, so, total, guard_field, bucket, label, step, resu
 		}
 	)
 	submit(je)
-	if not _claim_field("Sales Order", so.name, guard_field, je.name):
-		_cancel_and_drop(je)
+	if not _claim_field("Sales Order", so.name, guard_field, je.name, commit=False):
+		_cancel_and_drop(je, commit=False)
 		_fail(
 			result,
 			so.name,
@@ -943,8 +971,8 @@ def _move_return_stock(config, so, result, pending=None):
 		}
 	)
 	submit(se)
-	if not _claim_field("Sales Order", so.name, "custom_postex_return_entry", se.name):
-		_cancel_and_drop(se)
+	if not _claim_field("Sales Order", so.name, "custom_postex_return_entry", se.name, commit=False):
+		_cancel_and_drop(se, commit=False)
 		_fail(
 			result,
 			so.name,
@@ -993,6 +1021,7 @@ def close_terminals(config: AccountConfig, result: dict, limit: int = MAX_DOCS_P
 			clear_failures(so.name)
 			frappe.db.commit()
 		except Exception as exc:
+			frappe.db.rollback()
 			log_error(
 				"PostEx terminal handling failed",
 				f"{order.name}: {exc}\n{frappe.get_traceback()}",

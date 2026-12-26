@@ -17,6 +17,7 @@ import datetime
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from postex_integration.settlement import charge_split, withholding_amount
 from postex_integration.settlement_log import (
@@ -224,6 +225,39 @@ class TestCutover(unittest.TestCase):
 		)
 		self.assertFalse(row_before_cutover({"cpr_date": ""}, None))
 
+	def test_final_payout_date_is_preferred_then_upfront_then_delivery(self):
+		cutover = "2026-11-20"
+		self.assertFalse(
+			row_before_cutover(
+				{
+					"upfront_cpr_date": "2026-11-10",
+					"cpr_date": "2026-11-25",
+					"delivered_on": "2026-11-25",
+				},
+				cutover,
+			)
+		)
+		self.assertFalse(
+			row_before_cutover(
+				{
+					"upfront_cpr_date": "",
+					"cpr_date": "2026-11-25",
+					"delivered_on": "2026-11-10",
+				},
+				cutover,
+			)
+		)
+		self.assertTrue(
+			row_before_cutover(
+				{
+					"upfront_cpr_date": "",
+					"cpr_date": "",
+					"delivered_on": "2026-11-10",
+				},
+				cutover,
+			)
+		)
+
 
 class TestPaymentState(unittest.TestCase):
 	"""Paid means the whole COD arrived, not that some money arrived.
@@ -285,5 +319,16 @@ class TestApplyGuard(unittest.TestCase):
 		self.assertIsNotNone(message)
 		self.assertIn("Reconcile From", message)
 
-	def test_the_tick_allows_a_full_replay(self):
-		self.assertIsNone(apply_blocker(None, True))
+	def test_the_legacy_tick_no_longer_allows_a_full_replay(self):
+		self.assertIsNotNone(apply_blocker(None, True))
+
+	def test_csv_reconciliation_uses_the_shared_settle_lock(self):
+		from postex_integration import settlement_log
+
+		with patch("postex_integration.tasks.run_locked", return_value={"ok": True}) as lock:
+			self.assertEqual(
+				settlement_log.reconcile_account_locked("PEX-ACC-1", "x.csv", dry_run=True),
+				{"ok": True},
+			)
+		self.assertEqual(lock.call_args.args[0], "settle")
+		self.assertEqual(lock.call_args.args[1], "PEX-ACC-1")

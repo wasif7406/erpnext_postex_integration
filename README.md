@@ -398,13 +398,23 @@ puts the order back at the head of the cursor.
 
 ---
 
-### 4.3 Settlement upload (build 2026-12-26.1)
+### 4.3 Settlement upload (build 2026-12-26.2)
 
-After updating the app, migrate the site for the new child table and fields, rebuild assets and reload Desk. Recheck old drafts. Do not replay an Applied file to correct its historical summary.
+**Setup.** Back up the site, pause settlement workers during upgrade, migrate (`bench --site <site> migrate`), rebuild assets (`bench build --app postex_integration`), restart workers and refresh Desk. Migration creates the record, evidence and outcome tables. It does not import history or post accounting. Recheck old drafts. Do not edit applied uploads.
 
-1. In **PostEx Settlement Upload**, select the account, attach the original CSV and set **Reconcile From** to the first uncovered payout date. Full history is unsafe if earlier lump postings exist. Optional: enter one `CPR, amount` per line in **Payouts and wallet comparison**. This compares the export with supplied statement credits, not live bank balances. Split payouts can be provisional; no balancing entries are created.
-2. **Check** saves a preview but posts nothing. Review exceptions and choose **Add** or **Skip** separately for every eligible zero-COD delivery. Skip leaves that parcel untouched. Add is for genuine free replacements, not prepaid sales. For missing orders open the row and select the customer, one stock item, quantity and warehouse. This creates a zero-value order and stock-updating invoice; verified existing orders get only the missing fee. No COD payment is created. Duplicate or ambiguous matches need manual resolution.
-3. **Apply** requires the checked file, settings and saved revision. Rechecking resets decisions. The old path-based API is preview-only. Successful parcels can commit separately: after an interruption run Check again, inspect existing entries, and review choices before retrying. Applied uploads are final, including those with exceptions; use a new check after resolving exceptions.
+**Before date-free Apply**, an authorized manager must preview and confirm the historical setup on each PostEx Account. Choose the last date in the historical period, not the date of the adjustment journal. Confirmation is not a routine setting to overwrite.
+
+- **Matched Journal Entry:** attach the original export and select the submitted journal. Verify the proposed membership, accounts and amount against the underlying books. Confirmation creates parcel evidence only. A matching total alone is not proof of membership. Do not use a net adjustment covering a mix of fees as a parcel-level return journal.
+- **Unresolved cutoff:** when old charges cannot be allocated exactly, acknowledge the uncertain period. Nothing is registered as paid. Unverified returns through the selected date stay in review; newer verified work can proceed.
+- **No prior history:** only for a genuinely new account. Choose a boundary before the first parcel. Never use this to bypass unresolved accounting.
+
+**Routine:** select the account, attach a Settlement Logs CSV and press **Check**. Reconcile From is an optional scope filter under Advanced, not proof of coverage. The legacy Allow Full History checkbox no longer authorizes posting. You may optionally supply one `CPR, amount` per line to compare export totals with statement credits; this never creates a balancing entry.
+
+Review proposed postings and exceptions. For each unresolved zero-COD delivery, choose **Add** (missing order: customer, stock item, quantity and warehouse; verified existing replacement: missing fee only), **Skip** for this upload, or **Exclude** with a reason for future imports too. Restore an exclusion from its PostEx Settlement Record and run Check again. Existing verified replacements need no new decision. Rechecking resets unsaved decisions.
+
+**Apply** requires the checked file, saved revision and unchanged proposed postings. Covered parcels are verified against submitted documents. Unresolved rows are not posted. Inspect the parcel outcomes, document links and exceptions. Use PostEx Settlement Record to search by tracking, order or CPR. If interrupted, run Check again: earlier parcels may have committed. For a final upload with exceptions, resolve the evidence and check a new upload. Never delete records to force a replay.
+
+**Release gate:** run the Python suite, the Node Desk harness, and isolated Frappe bench tests before enabling production. On that bench, race CSV and polling, interrupt a posting between journal and payment, repeat the export, and check document counts, invoice allocations, stock ledger, trial balance and wallet statement. The local mock suite alone cannot establish database isolation or live ledger results. If a check fails, keep posting paused, retain the evidence and review the failed transaction before resuming; do not revert code against a newer schema without a compatible backup.
 
 Recovery of missed bookings is separately opt-in via site setting `postex_enable_booking_recovery=1`. Keep it off until historical unbooked orders and account assignments have been reviewed. It also requires an enabled, syncing, auto-booking account outside dry-run mode.
 

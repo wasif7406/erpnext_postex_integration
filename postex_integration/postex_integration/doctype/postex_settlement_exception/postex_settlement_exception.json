@@ -22,7 +22,7 @@
    "fieldtype": "Select",
    "in_list_view": 1,
    "label": "Result",
-   "options": "\nNo Sales Order\nNo Invoice\nPartial Payment\nDuplicate Tracking\nAmbiguous Match\nOther Status\nFailed",
+   "options": "\nNo Sales Order\nNo Invoice\nPartial Payment\nDuplicate Tracking\nAmbiguous Match\nOther Status\nNeeds Review\nFailed",
    "reqd": 1
   },
   {

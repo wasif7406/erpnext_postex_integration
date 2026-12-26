@@ -1,17 +1,20 @@
-// PostEx Settlement Upload: Check -> review zero-COD rows -> Apply.
+// PostEx Settlement Upload: Check -> review decisions -> Apply.
 //
-// Check is read-only and fills the counters, exceptions and zero-COD review
-// rows. Review decisions are explicit per row (no defaults, no bulk action)
-// and can only be edited while the status is Checked. Apply saves any pending
-// changes first and books through the same API methods as before.
+// Check is read-only and fills the audit rows and zero-COD decisions. Decisions
+// are explicit per parcel (no defaults and no bulk action) and can only be edited
+// while the status is Checked. Apply saves pending changes first and sends the
+// saved revision with the request.
 (() => {
+const FINISHED = ["Applied", "Applied with Exceptions"];
+const DECISIONS = ["Add", "Skip", "Exclude"];
+
 frappe.ui.form.on("PostEx Settlement Upload", {
 	refresh(frm) {
 		const status = frm.doc.status || "Draft";
-		const finished = status === "Applied" || status === "Applied with Exceptions";
+		const finished = FINISHED.includes(status);
 		const header_editable = status === "Draft" || status === "Checked" || status === "Failed";
 
-		["account", "settlement_file", "from_date", "allow_full_history"].forEach((fieldname) => {
+		["account", "settlement_file", "from_date"].forEach((fieldname) => {
 			frm.set_df_property(fieldname, "read_only", header_editable ? 0 : 1);
 		});
 		frm.set_df_property(
@@ -19,13 +22,23 @@ frappe.ui.form.on("PostEx Settlement Upload", {
 			"read_only",
 			status === "Draft" || status === "Checked" ? 0 : 1
 		);
-		for (const [section, table] of [["section_zero_review", "zero_review"], ["section_exceptions", "exceptions"], ["section_booked", "booked"]]) {
+
+		for (const [section, table] of [
+			["section_zero_review", "zero_review"],
+			["section_outcomes", "parcel_outcomes"],
+			["section_exceptions", "exceptions"],
+			["section_booked", "booked"],
+		]) {
 			frm.toggle_display(section, Boolean((frm.doc[table] || []).length));
 		}
 		frm.toggle_display("section_status", status !== "Draft");
 		frm.toggle_display("section_result", status !== "Draft");
+		frm.toggle_display("section_cpr", status !== "Draft");
+		frm.toggle_display(
+			"section_advanced",
+			!finished && (header_editable || Boolean(frm.doc.from_date))
+		);
 		configure_zero_review(frm, status === "Checked");
-
 		render_intro(frm);
 
 		if (finished) {
@@ -47,7 +60,18 @@ frappe.ui.form.on("PostEx Settlement Upload", {
 });
 
 frappe.ui.form.on("PostEx Zero COD Review", {
-	decision(frm) { render_intro(frm); },
+	decision(frm, cdt, cdn) {
+		const row = locals[cdt][cdn];
+		if (row.decision !== "Exclude" && row.reason) {
+			if (typeof frappe.model.set_value === "function") {
+				frappe.model.set_value(cdt, cdn, "reason", "");
+			} else {
+				row.reason = "";
+				frm.refresh_field("zero_review");
+			}
+		}
+		render_intro(frm);
+	},
 });
 
 function configure_zero_review(frm, editable) {
@@ -57,9 +81,6 @@ function configure_zero_review(frm, editable) {
 	}
 	const grid = wrapper.grid;
 	if (grid) {
-		// Review rows come from Check. Never let a user add, delete or bulk-add
-		// rows from the grid; they only choose a decision and supply missing
-		// order details.
 		lock_grid_rows(grid);
 	}
 
@@ -83,22 +104,35 @@ function lock_grid_rows(grid) {
 	}
 }
 
+function decision_state(doc) {
+	const rows = doc.zero_review || [];
+	const pending = rows.filter((row) => !DECISIONS.includes(row.decision)).length;
+	const missing_reason = rows.filter(
+		(row) => row.decision === "Exclude" && !String(row.reason || "").trim()
+	).length;
+	const exception_count = (doc.exceptions || []).length;
+	const wallet_diffs = wallet_differences(doc);
+	return {
+		rows,
+		pending,
+		missing_reason,
+		exception_count,
+		wallet_diffs,
+		needs_review: pending + missing_reason + exception_count + wallet_diffs,
+		has_decisions: rows.some((row) => DECISIONS.includes(row.decision)),
+	};
+}
+
 function render_intro(frm) {
 	const doc = frm.doc || {};
 	const status = doc.status || "Draft";
-	const zero_rows = doc.zero_review || [];
-	const pending = zero_rows.filter((row) => !row.decision).length;
-	const exception_count = (doc.exceptions || []).length;
-	const wallet_diffs = wallet_differences(doc);
-	const needs_review = pending + exception_count + wallet_diffs;
-	const has_decisions = zero_rows.some((row) => row.decision);
-
+	const state = decision_state(doc);
 	const bits = [
 		__("{0} rows", [cint(doc.rows || 0)]),
 		__("{0} new", [cint(doc.settled || 0)]),
-		__("{0} needs review", [needs_review]),
+		__("{0} needs review", [state.needs_review]),
 	];
-	const next = next_step(status, pending, exception_count, wallet_diffs, has_decisions);
+	const next = next_step(status, state);
 	const lines = [
 		`<strong>${esc(__("Check → Review → Apply"))}</strong>`,
 		`<strong>${esc(status)}</strong> · ${esc(bits.join(" · "))}`,
@@ -106,29 +140,32 @@ function render_intro(frm) {
 	if (next) {
 		lines.push(`<span class="text-muted">${esc(next)}</span>`);
 	}
-	frm.set_intro(lines.join("<br>"), intro_color(status, needs_review));
+	frm.set_intro(lines.join("<br>"), intro_color(status, state.needs_review));
 }
 
 function wallet_differences(doc) {
 	return cint(doc.wallet_difference_count || 0);
 }
 
-function next_step(status, pending, exception_count, wallet_diffs, has_decisions) {
+function next_step(status, state) {
 	if (status === "Draft") {
-		return __("Run Check to read the file and list anything that needs review.");
+		return __("Run Check to read the file and identify anything that needs review.");
 	}
 	if (status === "Checked") {
-		if (pending) {
-			return __("Choose Add or Skip on every zero-COD row, then Apply.");
+		if (state.pending) {
+			return __("Choose Add, Skip or Exclude on every zero-COD row, then Apply.");
 		}
-		if (exception_count || wallet_diffs) {
+		if (state.missing_reason) {
+			return __("Enter a reason for every excluded zero-COD row, then Apply.");
+		}
+		if (state.exception_count || state.wallet_diffs) {
 			return __("Review the flagged items below, then Apply.");
 		}
-		return __("Review the counts, then Apply to book the settlements and return costs.");
+		return __("Review the counts, then Apply to book missing settlements and return costs.");
 	}
 	if (status === "Applying") {
-		return has_decisions
-			? __("A run is in progress or was interrupted. Check again discards saved Add / Skip decisions; wait if possible.")
+		return state.has_decisions
+			? __("A run is in progress or was interrupted. Check again discards saved decisions; wait if possible.")
 			: __("A run is in progress or was interrupted. Wait, or run Check again.");
 	}
 	if (status === "Applied") {
@@ -158,7 +195,7 @@ function intro_color(status, needs_review) {
 
 function check(frm) {
 	const rows = frm.doc.zero_review || [];
-	const has_decisions = rows.some((row) => row.decision === "Add" || row.decision === "Skip");
+	const has_decisions = rows.some((row) => DECISIONS.includes(row.decision));
 	const run_check = () => save_then(frm, () => run(frm, "check_settlement_upload", false));
 
 	if (!has_decisions) {
@@ -166,7 +203,7 @@ function check(frm) {
 		return;
 	}
 	frappe.confirm(
-		__("Check again replaces the zero-COD review rows and discards saved Add / Skip decisions. Continue?"),
+		__("Check again replaces the zero-COD review rows and discards saved Add / Skip / Exclude decisions and exclusion reasons. Continue?"),
 		run_check
 	);
 }
@@ -189,14 +226,15 @@ function apply(frm) {
 	const rows = frm.doc.zero_review || [];
 	const add_count = rows.filter((row) => row.decision === "Add").length;
 	const skip_count = rows.filter((row) => row.decision === "Skip").length;
+	const exclude_count = rows.filter((row) => row.decision === "Exclude").length;
 	const replacements = rows.filter((row) => row.decision === "Add" && !row.sales_order);
 	const replacement_qty = replacements.reduce((total, row) => total + flt(row.qty), 0);
 	const wallet_diffs = wallet_differences(frm.doc);
-	const cutover = frm.doc.from_date
-		? __("Rows before {0} are skipped.", [frm.doc.from_date])
-		: __("No cutover set — every historical row is in scope.");
+	const scope = frm.doc.from_date
+		? __("Rows before {0} are excluded by the optional date filter.", [frm.doc.from_date])
+		: __("All parcels in the file will be checked; already-booked parcels will not be posted again.");
 	const confirm_parts = [
-		__("Zero-COD: {0} Add / {1} Skip.", [add_count, skip_count]),
+		__("Zero-COD: {0} Add / {1} Skip / {2} Exclude.", [add_count, skip_count, exclude_count]),
 		__("Replacements (stock impact): {0} ({1} units).", [replacements.length, replacement_qty]),
 	];
 	if (wallet_diffs) {
@@ -204,14 +242,14 @@ function apply(frm) {
 	}
 
 	frappe.confirm(
-		__("Book the settlements and return costs this file proves? {0} {1} This cannot be undone from this screen.", [
-			cutover,
+		__("Apply this checked reconciliation? {0} {1} Accounting entries cannot be undone from this screen.", [
+			scope,
 			confirm_parts.join(" "),
 		]),
 		() => {
-			// Save first: review decisions and wallet credits live on the saved
-			// document. Wallet-credit changes reset the status to Draft on save,
-			// so check again after saving before calling Apply.
+			// Decisions and wallet credits live on the saved document. Wallet
+			// credits are inputs, so changing them resets status to Draft and
+			// requires another Check before Apply.
 			save_then(frm, () => {
 				if (frm.doc.status !== "Checked") {
 					show_notice(
@@ -236,8 +274,14 @@ function validate_zero_review(frm) {
 	for (let i = 0; i < rows.length; i++) {
 		const row = rows[i];
 		const label = row.tracking || row.ref || __("row {0}", [i + 1]);
-		if (row.decision !== "Add" && row.decision !== "Skip") {
-			return __("Row {0} ({1}): choose Add or Skip.", [i + 1, label]);
+		if (!DECISIONS.includes(row.decision)) {
+			return __("Row {0} ({1}): choose Add, Skip or Exclude.", [i + 1, label]);
+		}
+		if (row.decision === "Exclude") {
+			if (!String(row.reason || "").trim()) {
+				return __("Row {0} ({1}): enter a reason for Exclude.", [i + 1, label]);
+			}
+			continue;
 		}
 		if (row.decision === "Skip" || row.sales_order) {
 			// A matched Sales Order only needs the fee booked; an explicit Skip

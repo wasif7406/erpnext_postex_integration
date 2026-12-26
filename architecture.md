@@ -374,10 +374,19 @@ then `api.requeue_order(sales_order)` clears the quarantine and puts it at the
 head of the cursor.
 
 **When a payout does not appear:** upload the merchant's `Settlement_Logs_*.csv`
-on `PostEx Settlement Upload`, set **Reconcile From** to the day after the last
-CPR already reconciled, press **Check**, read the Exceptions table, then
-**Apply**. The API's `settle` flag is the only automatic signal and it can stay
-`false` for an order a CPR has paid.
+on `PostEx Settlement Upload`, press **Check**, review proposed actions and
+exceptions, then **Apply**. Reconcile From is optional after historical setup.
+The API's `settle` flag can stay `false` for an order a CPR has paid.
+
+**Duplicate protection:** `parcel_events` coordinates `parcel_evidence` and
+`parcel_store` for CSV, polling and automatic return costs. A database key
+identifies company + merchant account + normalized tracking + event, not a
+particular CPR or upload. Each claim and its verified documents commit together.
+The CSV adapter stores proposed amounts and outcomes per line; the upload
+fingerprint protects the checked file, not payment identity. A prior appearance
+is never payment evidence. ERPNext documents are authoritative. History setup
+stores separately confirmed allocations or an unresolved historical boundary;
+ordinary site migration never invents historical payments. See README §4.3.
 
 **When a return cost looks missing:** the API returns `transactionFee: 0` for a
 returned parcel; the cost lives in `reversalFee`/`reversalTax` (which the app

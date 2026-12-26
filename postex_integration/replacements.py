@@ -969,7 +969,7 @@ def _fee_ledger_rows(config, ctx, so, order_name, invoice_name, linked_entries):
 
 	if not parts:
 		return []
-	return list(
+	rows = list(
 		frappe.db.sql(
 			f"""
 			select je.name as entry, jea.account as account,
@@ -989,6 +989,17 @@ def _fee_ledger_rows(config, ctx, so, order_name, invoice_name, linked_entries):
 		)
 		or []
 	)
+	# SQL narrows candidates only. A shorter order reference embedded in a
+	# different parcel's identifier must not suppress a genuine missing fee.
+	matched = set(linked_entries)
+	for row in rows:
+		ref = row.get('reference_name')
+		if ((order_name and row.get('reference_type') == 'Sales Order' and ref == order_name)
+			or (invoice_name and row.get('reference_type') == 'Sales Invoice' and ref == invoice_name)
+			or any(re.search(r'(?<![\w-])' + re.escape(token) + r'(?![\w-])',
+			                 row.get('user_remark') or '', re.IGNORECASE) for token in needles)):
+			matched.add(row.get('entry'))
+	return [row for row in rows if row.get('entry') in matched]
 
 
 def _summarise_fee_ledger(rows, config, required, linked_entries=()):

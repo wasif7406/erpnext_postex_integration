@@ -198,7 +198,9 @@ def exclude_quarantined_sql() -> str:
 	return "ifnull(custom_postex_needs_attention, 0) = 0"
 
 
-def claim_field(doctype: str, name: str, fieldname: str, value: str, allow=None) -> bool:
+def claim_field(
+	doctype: str, name: str, fieldname: str, value: str, allow=None, commit: bool = True
+) -> bool:
 	"""Atomically store `value` in a link field, but only if nobody else owns it.
 
 	`frappe.db.set_value` writes unconditionally, which made the old
@@ -233,7 +235,8 @@ def claim_field(doctype: str, name: str, fieldname: str, value: str, allow=None)
 		""",
 		tuple(params),
 	)
-	frappe.db.commit()
+	if commit:
+		frappe.db.commit()
 	return frappe.db.get_value(doctype, name, fieldname) == value
 
 

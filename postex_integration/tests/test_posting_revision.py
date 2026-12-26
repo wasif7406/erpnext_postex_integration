@@ -440,8 +440,24 @@ class PollingFrappe(FakeFrappe):
 		return super().get_doc(doctype_or_values, name)
 
 
+class Guard:
+	covered = False
+
+	def __init__(self):
+		self.finished = 0
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, *args):
+		return False
+
+	def finish(self):
+		self.finished += 1
+
+
 class TestPollingSafety(unittest.TestCase):
-	def poll(self, invoice_doc):
+	def poll(self, invoice_doc, settle_behavior=None, covered=False):
 		row = order(
 			docstatus=1,
 			custom_postex_status="Delivered",
@@ -450,6 +466,8 @@ class TestPollingSafety(unittest.TestCase):
 		)
 		fake = PollingFrappe(row, invoice_doc)
 		self.fake = fake
+		self.guard = Guard()
+		self.guard.covered = covered
 		client = Mock()
 		client.payment_status.return_value = {
 			"settle": True,
@@ -463,13 +481,36 @@ class TestPollingSafety(unittest.TestCase):
 			settlement, "PostExClient", return_value=client
 		), patch.object(settlement, "field_exists", return_value=False), patch.object(
 			settlement, "tracking_conflict", return_value=None
-		), patch.object(settlement, "settle_order", return_value=invoice_doc), patch.object(
+		), patch("postex_integration.parcel_events.posting", return_value=self.guard), (
+			patch.object(settlement, "settle_order", side_effect=settle_behavior)
+			if settle_behavior else patch.object(settlement, "settle_order", return_value=invoice_doc)
+		) as settle, patch.object(
 			settlement, "bump_failures"
 		) as bump, patch.object(
 			settlement, "_mark_settled_on_order"
 		) as mark:
 			result = settlement.reconcile_account(Config.name)
+		self.settle, self.result = settle, result
 		return result, bump, mark
+
+	def test_covered_event_skips_posting_and_counts_nothing(self):
+		result, _bump, mark = self.poll(invoice(), covered=True)
+		self.settle.assert_not_called()
+		self.assertEqual(result["settled"], 0)
+		self.assertEqual(result.get("failed", []), [])
+		mark.assert_not_called()
+
+	def test_failed_posting_rolls_back_partial_result_links(self):
+		def fail(*args, **kwargs):
+			kwargs["result"]["charges_entries"].append("TEMP-JE")
+			kwargs["result"]["payments"].append("TEMP-PE")
+			raise settlement.SettlementPostingError("boom", "payment")
+		result, _bump, mark = self.poll(invoice(), settle_behavior=fail)
+		self.assertEqual(result["settled"], 0)
+		self.assertEqual(result["charges_entries"], [])
+		self.assertEqual(result["payments"], [])
+		self.assertIn("boom", result["failed"][-1]["error"])
+		mark.assert_not_called()
 
 	def test_polling_query_excludes_zero_grand_total_orders(self):
 		self.poll(invoice())
@@ -504,6 +545,7 @@ class TestPollingSafety(unittest.TestCase):
 			custom_postex_payout_checked_on="",
 		)
 		fake = PollingFrappe(row, invoice_doc)
+		guard = Guard()
 		client = Mock()
 		client.payment_status.return_value = {
 			"settle": True,
@@ -516,7 +558,9 @@ class TestPollingSafety(unittest.TestCase):
 			settlement, "PostExClient", return_value=client
 		), patch.object(settlement, "field_exists", return_value=False), patch.object(
 			settlement, "tracking_conflict", return_value=None
-		), patch.object(settlement, "settle_order", side_effect=error), patch.object(
+		), patch("postex_integration.parcel_events.posting", return_value=guard), patch.object(
+			settlement, "settle_order", side_effect=error
+		), patch.object(
 			settlement, "bump_failures"
 		) as bump, patch.object(settlement, "_mark_settled_on_order") as mark:
 			result = settlement.reconcile_account(Config.name)
@@ -534,6 +578,7 @@ class TestPollingSafety(unittest.TestCase):
 			custom_postex_payout_checked_on="",
 		)
 		fake = PollingFrappe(row, invoice_doc)
+		guard = Guard()
 		client = Mock()
 		client.payment_status.return_value = {
 			"settle": True,
@@ -546,12 +591,16 @@ class TestPollingSafety(unittest.TestCase):
 			settlement, "PostExClient", return_value=client
 		), patch.object(settlement, "field_exists", return_value=False), patch.object(
 			settlement, "tracking_conflict", return_value=None
-		), patch.object(settlement, "settle_order", return_value=invoice_doc), patch.object(
+		), patch("postex_integration.parcel_events.posting", return_value=guard), patch.object(
+			settlement, "settle_order", return_value=invoice_doc
+		) as settle, patch.object(
 			settlement, "bump_failures"
 		), patch.object(settlement, "_mark_settled_on_order"):
 			result = settlement.reconcile_account(Config.name)
 		self.assertEqual(result["settled"], 1)
 		self.assertEqual(result.get("failed", []), [])
+		self.assertEqual(guard.finished, 1)
+		self.assertEqual(settle.call_count, 1)
 
 
 if __name__ == "__main__":

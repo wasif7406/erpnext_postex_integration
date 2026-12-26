@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from postex_integration import api, settlement_log as sl, upload_service as service
+from postex_integration import parcel_events as events, api, settlement_log as sl, upload_service as service
 from postex_integration.upload_review import choices, credits, compare_payouts
 
 
@@ -48,6 +48,13 @@ class TestUpload(unittest.TestCase):
 		                           (service, 'get_account', lambda a: cfg), (sl, 'get_account', lambda a: cfg),
 		                           (sl, 'AccountConfig', lambda a: cfg), (sl, '_resolve_order', match)):
 			stack.enter_context(patch.object(module, key, value))
+		self.history = stack.enter_context(patch.object(events.history_setup, 'row_issue', return_value=None))
+		self.prefetch = stack.enter_context(patch.object(events.parcel_store, 'prefetch', return_value={}))
+		self.claim = stack.enter_context(patch.object(events.parcel_store, 'claim', return_value=None))
+		self.store = stack.enter_context(patch.object(events.parcel_store, 'save', return_value='REC-1'))
+		stack.enter_context(patch.object(events, '_lock_order', side_effect=lambda order: order))
+		self.verify = stack.enter_context(patch.object(events.parcel_evidence, 'verify', side_effect=lambda cfg, order, *args:
+			{'state': 'covered' if order is self.doc else 'new', 'evidence': []}))
 		self.process = stack.enter_context(patch.object(service, 'process_replacement'))
 		self.process.return_value = dict(created=True, sales_order='SO1', invoice='SI1', fee_entry='JE1', fee_amount=179.4)
 
@@ -111,6 +118,53 @@ class TestUpload(unittest.TestCase):
 			self.execute()
 		self.assertEqual(self.doc.status, 'Checked')
 		self.process.assert_not_called()
+
+	def test_skip_and_permanent_exclusion_are_distinct(self):
+		self.execute(True)
+		first, second = self.doc.zero_review
+		first.update(decision='Exclude', reason=' ')
+		second.update(decision='Skip')
+		with self.assertRaisesRegex(ValueError, 'reason'):
+			self.execute()
+		first['reason'] = 'Not a replacement'
+		self.execute()
+		self.process.assert_not_called()
+		self.store.assert_called_once()
+		self.assertEqual(self.store.call_args.kwargs['status'], 'Excluded')
+		self.assertEqual([x['outcome'] for x in self.doc.parcel_outcomes], ['excluded', 'skipped_by_choice'])
+
+	def test_changed_shortfall_requires_fresh_check(self):
+		self.execute(True)
+		for row in self.doc.zero_review:
+			row.update(decision='Skip')
+		self.verify.side_effect = lambda *a: {'state': 'new', 'missing_fee': 1.25}
+		with self.assertRaisesRegex(ValueError, 'proposed posting changed'):
+			self.execute()
+		self.claim.assert_not_called()
+
+	def test_failed_read_back_rolls_back_documents_and_links(self):
+		self.execute(True)
+		self.doc.zero_review[0].update(decision='Add', customer='C', item_code='IT', qty=1, warehouse='Stores')
+		self.doc.zero_review[1].update(decision='Skip')
+		self.verify.side_effect = lambda *a: {'state': 'new'}
+		result = self.execute()
+		self.assertEqual(result['status'], 'Applied with Exceptions')
+		self.assertEqual(result['booked'], 0)
+		self.assertFalse(self.doc.zero_review[0].get('invoice'))
+		self.store.assert_not_called()
+		self.assertTrue(self.db.rollback.called)
+
+	def test_prior_evidence_revalidated_without_new_decisions(self):
+		self.doc.from_date = None
+		self.verify.side_effect = lambda *a: {'state': 'covered'}
+		self.execute(True)
+		self.assertFalse(self.doc.zero_review)
+		self.assertEqual(len(self.doc.parcel_outcomes), 2)
+		self.claim.assert_not_called()
+		with patch.object(events.history_setup, 'apply_blocker', return_value=None):
+			self.execute()
+		self.process.assert_not_called()
+		self.assertEqual(self.doc.booked, [])
 
 	def test_credit_comparison(self):
 		text, count = compare_payouts({'C1':{'expected_net':500.75}, 'C2':{'expected_net':50, 'flags':['timing']}}, credits('C1,324.50\nC2,50'))

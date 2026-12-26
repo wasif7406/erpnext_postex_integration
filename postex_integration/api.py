@@ -404,7 +404,9 @@ def settlement_file_path(doc) -> str:
 		file_name = value
 	if not file_name:
 		frappe.throw(_("Could not find the attached file {0}.").format(value))
-	path = frappe.get_doc("File", file_name).get_full_path()
+	attachment = frappe.get_doc("File", file_name)
+	attachment.check_permission("read")
+	path = attachment.get_full_path()
 	if not path or not os.path.exists(path):
 		frappe.throw(
 			_("The attached file is not on this server ({0}). Re-upload it.").format(value)
