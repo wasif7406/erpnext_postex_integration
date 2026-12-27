@@ -769,6 +769,20 @@ def _expected_delivery_amounts(config, so, row):
 def _verify_delivery(config, order, row, tracking, result, record_status, record_items):
 	so = _load_order(config, order, row, tracking)
 	result["sales_order"] = _doc_name(so)
+	# The automatic feed synthesizes COD from grand_total. A captured
+	# Shopify advance is not a courier payout and must not be posted twice.
+	if _get(so, 'custom_shopify_store') and _get(so, 'shopify_order_id'):
+		try:
+			if frappe.db.exists('DocType', 'Shopify Order Sync Record'):
+				payment = frappe.db.get_value('Shopify Order Sync Record', {
+					'store': _get(so, 'custom_shopify_store'), 'shopify_order_id': str(_get(so, 'shopify_order_id')),
+				}, ['payment_type', 'cod_amount'], as_dict=True)
+				if payment and (_get(payment, 'payment_type') != 'COD' or not _eq(_get(payment, 'cod_amount'), _get(so, 'grand_total'))):
+					raise EvidenceError('Non-full Shopify COD: reconcile Shopify receipts and courier collection manually.')
+		except EvidenceError:
+			raise
+		except Exception as exc:
+			raise EvidenceError('Cannot verify Shopify collection type.') from exc
 	invoice = _resolve_invoice(config, so, tracking, "Delivery")
 	result["invoice"] = _doc_name(invoice)
 	cod_known, row_cod = _known_number(row, "cod")

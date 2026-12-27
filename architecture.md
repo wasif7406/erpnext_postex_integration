@@ -414,6 +414,29 @@ a `Skipped` row to `PostEx Booking Log`, and `risk_held` into the run counters.
 merchant's decision. The worklist for everything held is the report
 **PostEx Manual Booking Queue**.
 
+### 11A.1 Shopify-managed orders: the collection amount is decided upstream
+
+For a Sales Order with `custom_shopify_store`, `booking` no longer sends the
+raw `grand_total` as `invoicePayment`. It reloads the order under the
+`postex-book-<SO>` lock (the same lock the Shopify connector takes for edits
+and cancellations, so a stale pre-lock snapshot is discarded) and asks the
+Shopify app for `order_policy.booking_amount`:
+
+* the amount matches the **verified Shopify payment** — the full total for
+  COD, `0` for prepaid, the outstanding part for a partial payment;
+* a missing/older Shopify app, an unverified or changed Order Sync Record, a
+  non-PKR order, a moved order or a non-courier processing owner raises
+  `PostExConfigError`: the booking **fails closed** instead of guessing;
+* orders without `custom_shopify_store` keep the old behaviour exactly.
+
+The delivery verifier (`parcel_evidence._verify_delivery`) holds the same
+line for money: when the order's `Shopify Order Sync Record` says the payment
+was not a **full COD** (partial, prepaid or a recorded amount that differs
+from the SO total), the delivery is **not auto-posted as a full COD receipt** —
+the Shopify-collected share and the courier collection must be reconciled by
+hand. A standard full-COD order, and any order booked before the record
+existed, is unaffected.
+
 ## 11B. What the booking sends as text
 
 `booking.build_payload` composes the two free-text fields from pure helpers in
@@ -435,6 +458,10 @@ merchant's decision. The worklist for everything held is the report
   cash moves and the invoice is only flagged Paid.
 * **No partial-payment booking.** A payout that does not cover the COD is
   reported, because settling the invoice books the whole outstanding.
+* **Split Shopify payments are never auto-settled as full COD.** A partial or
+  prepaid Shopify order is booked with its verified collection amount and its
+  delivery evidence is held for manual reconciliation, so a Shopify-captured
+  advance is not counted a second time as courier cash.
 * **The webhook never creates documents**, so there is exactly one writer for
   invoices and stock.
 

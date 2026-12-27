@@ -58,6 +58,10 @@ def book_order(sales_order, account=None, source="manual") -> dict:
 
 	try:
 		with filelock(f"postex-book-{so.name}", timeout=0):
+			if so.get('custom_shopify_store'):
+				# Shopify edits/cancellations take the same lock. Discard a stale
+				# pre-lock snapshot before constructing the courier request.
+				so = frappe.get_doc('Sales Order', sales_order, for_update=True)
 			return _book_order(so, account=account, source=source, result=result)
 	except LockTimeoutError:
 		return _fail(
@@ -823,6 +827,19 @@ def booking_sweep(account=None, limit=50) -> dict:
 # ---------------------------------------------------------------------------
 # Payload
 # ---------------------------------------------------------------------------
+def _collection_amount(so):
+	"""Never fall back to the full price of a connector-managed sale."""
+	if not so.get('custom_shopify_store'):
+		return round(flt(so.grand_total), 2)
+	try:
+		from shopify_integration.order_policy import booking_amount
+		return booking_amount(so)
+	except ImportError as exc:
+		raise PostExConfigError('Upgrade the Shopify connector and verify this order before booking.') from exc
+	except ValueError as exc:
+		raise PostExConfigError(str(exc)) from exc
+
+
 def build_payload(so, config) -> tuple[dict, str]:
 	"""Build the add-order payload. Returns (payload, reference)."""
 	pickup_address = (config.account.get("pickup_address") or "").strip()
@@ -862,7 +879,7 @@ def build_payload(so, config) -> tuple[dict, str]:
 		"customerPhone": phone,
 		"deliveryAddress": delivery_address,
 		"cityName": city,
-		"invoicePayment": round(flt(so.grand_total), 2),
+		"invoicePayment": _collection_amount(so),
 		"items": int(qty) if qty else 1,
 		"orderDetail": order_detail_text(
 			detail,

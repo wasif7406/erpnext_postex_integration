@@ -467,6 +467,21 @@ Tick **Allow Parcel to Be Opened** on the PostEx Account to append **"Allowed to
 to the Order Detail. It is off by default, and the phrase is not repeated if the item text
 or `default_order_detail` already contains it.
 
+### 5.3 Shopify orders: what the courier collects
+
+When the Sales Order belongs to a Shopify store (`custom_shopify_store`), the parcel's
+`invoicePayment` is **not** the raw order total. The app reloads the order under the
+booking lock and asks the Shopify connector for the verified collection amount: the full
+total for COD, `0` for a prepaid order, and only the outstanding part when the customer
+already paid something in Shopify. If the Shopify app is missing or old, the order is
+unverified, changed, held for review, non-PKR or already moved, booking **refuses** with
+a configuration error — it never guesses. Orders without a Shopify store behave exactly
+as before.
+
+The delivery verifier applies the same rule to money: a partial or prepaid Shopify order
+is never auto-posted as a full COD receipt. Its courier collection and the share Shopify
+already captured are reconciled manually (the settlement record shows the hold).
+
 ---
 
 ## 6. Migration from the Server Scripts
