@@ -1,0 +1,322 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "field:record_key",
+ "creation": "2026-12-28 12:00:00.000000",
+ "description": "Durable history of a PostEx tracking number: immutable replacement relationship and reason, prior tracking chain, expected/verified COD and links to existing stock, invoice and courier-cost evidence. Written only through postex_integration.tracking_history; no accounting posting.",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "record_key",
+  "tracking",
+  "company",
+  "postex_account",
+  "lifecycle",
+  "role",
+  "origin",
+  "reference_number",
+  "column_break_identity",
+  "sales_order",
+  "source_sales_order",
+  "replaces_tracking",
+  "booking_log",
+  "section_commercial",
+  "expected_collection",
+  "verified_collection",
+  "column_break_commercial",
+  "replacement_reason",
+  "rebooking_reason",
+  "cancellation_reason",
+  "section_evidence",
+  "sales_invoice",
+  "fee_entry",
+  "settlement_record",
+  "column_break_evidence",
+  "delivery_fee",
+  "delivery_tax",
+  "return_fee",
+  "return_tax",
+  "section_notes",
+  "collection_evidence",
+  "cost_evidence",
+  "section_dates",
+  "first_seen_on",
+  "last_seen_on",
+  "known_amounts"
+ ],
+ "fields": [
+  {
+   "fieldname": "record_key",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Record Key",
+   "read_only": 1,
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "tracking",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Tracking",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Company",
+   "options": "Company",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "postex_account",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "PostEx Account",
+   "options": "PostEx Account",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "lifecycle",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Tracking Lifecycle",
+   "options": "Booked\nCancelled\nDelivered\nReturned\nUnknown\nSuperseded",
+   "read_only": 1
+  },
+  {
+   "fieldname": "role",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Tracking Role",
+   "options": "Initial\nRebooking\nReplacement\nObserved",
+   "read_only": 1
+  },
+  {
+   "fieldname": "origin",
+   "fieldtype": "Data",
+   "label": "First Recorded By",
+   "read_only": 1,
+   "description": "manual, auto, sweep, recovered, sync, cancellation, settlement or reconciliation."
+  },
+  {
+   "fieldname": "reference_number",
+   "fieldtype": "Data",
+   "label": "Order Reference",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "column_break_identity",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "sales_order",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Sales Order",
+   "options": "Sales Order",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "source_sales_order",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Source Sales Order",
+   "options": "Sales Order",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "replaces_tracking",
+   "fieldtype": "Data",
+   "label": "Replaces Tracking",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "booking_log",
+   "fieldtype": "Link",
+   "label": "Booking Log",
+   "options": "PostEx Booking Log",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_commercial",
+   "fieldtype": "Section Break",
+   "label": "Commercial evidence"
+  },
+  {
+   "fieldname": "expected_collection",
+   "fieldtype": "Currency",
+   "label": "Expected Courier Collection",
+   "read_only": 1,
+   "description": "Amount sent to PostEx when the parcel was booked; immutable after first recording."
+  },
+  {
+   "fieldname": "verified_collection",
+   "fieldtype": "Currency",
+   "label": "Verified Courier COD",
+   "read_only": 1,
+   "description": "COD amount evidenced by a settlement row or verified zero-COD replacement. Not a receipt or bank payment."
+  },
+  {
+   "fieldname": "column_break_commercial",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "replacement_reason",
+   "fieldtype": "Small Text",
+   "label": "Replacement Reason",
+   "read_only": 1
+  },
+  {
+   "fieldname": "rebooking_reason",
+   "fieldtype": "Small Text",
+   "label": "Rebooking Reason",
+   "read_only": 1
+  },
+  {
+   "fieldname": "cancellation_reason",
+   "fieldtype": "Small Text",
+   "label": "Cancellation Reason",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_evidence",
+   "fieldtype": "Section Break",
+   "label": "Existing accounting / settlement evidence"
+  },
+  {
+   "fieldname": "sales_invoice",
+   "fieldtype": "Link",
+   "label": "Sales Invoice",
+   "options": "Sales Invoice",
+   "read_only": 1
+  },
+  {
+   "fieldname": "fee_entry",
+   "fieldtype": "Link",
+   "label": "Courier Fee Journal Entry",
+   "options": "Journal Entry",
+   "read_only": 1
+  },
+  {
+   "fieldname": "settlement_record",
+   "fieldtype": "Link",
+   "label": "Settlement Record",
+   "options": "PostEx Settlement Record",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_evidence",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "delivery_fee",
+   "fieldtype": "Currency",
+   "label": "Delivery Fee Evidence",
+   "read_only": 1
+  },
+  {
+   "fieldname": "delivery_tax",
+   "fieldtype": "Currency",
+   "label": "Delivery Fee Tax Evidence",
+   "read_only": 1
+  },
+  {
+   "fieldname": "return_fee",
+   "fieldtype": "Currency",
+   "label": "Return Fee Evidence",
+   "read_only": 1
+  },
+  {
+   "fieldname": "return_tax",
+   "fieldtype": "Currency",
+   "label": "Return Fee Tax Evidence",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_notes",
+   "fieldtype": "Section Break",
+   "label": "Evidence notes"
+  },
+  {
+   "fieldname": "collection_evidence",
+   "fieldtype": "Long Text",
+   "label": "Collection Evidence",
+   "read_only": 1
+  },
+  {
+   "fieldname": "cost_evidence",
+   "fieldtype": "Long Text",
+   "label": "Cost Evidence",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_dates",
+   "fieldtype": "Section Break",
+   "label": "Observation dates"
+  },
+  {
+   "fieldname": "first_seen_on",
+   "fieldtype": "Datetime",
+   "label": "First Seen On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_seen_on",
+   "fieldtype": "Datetime",
+   "label": "Last Seen On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "known_amounts",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "read_only": 1,
+   "label": "Recorded amount fields"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-28 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "PostEx Integration",
+ "name": "PostEx Tracking Record",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1
+  },
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager"
+  }
+ ],
+ "quick_entry": 0,
+ "sort_field": "first_seen_on",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}

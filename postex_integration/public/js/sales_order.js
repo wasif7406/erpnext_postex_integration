@@ -77,7 +77,17 @@ function add_order_actions(frm) {
 	frm.remove_custom_button(__("Reopen PostEx Booking"), __("PostEx"));
 	frm.remove_custom_button(__("Clear booking doubt"), __("PostEx"));
 	frm.remove_custom_button(__("Link PostEx Booking"), __("PostEx"));
+	frm.remove_custom_button(__("PostEx Tracking History"), __("PostEx"));
 	if (frm.doc.docstatus !== 1) return;
+
+	frm.add_custom_button(
+		__("PostEx Tracking History"),
+		() => {
+			frappe.route_options = { sales_order: frm.doc.name };
+			frappe.set_route("List", "PostEx Tracking Record");
+		},
+		__("PostEx")
+	);
 
 	// Fallback for sites where the Button field has not been migrated in yet.
 	if (

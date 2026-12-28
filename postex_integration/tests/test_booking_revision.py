@@ -9,7 +9,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from postex_integration import booking, config, hooks, tasks
+from postex_integration import booking, config, hooks, tasks, tracking_history
 from postex_integration.exceptions import PostExConfigError
 
 
@@ -253,9 +253,11 @@ class TestStaleReview(unittest.TestCase):
 			patch.object(booking.frappe, "db", create=True, new=db),
 			patch.object(booking, "now_datetime", return_value="2026-12-26 00:00:00"),
 			patch.object(booking, "clear_review") as clear,
+			patch.object(tracking_history, "record_booking") as history,
 		):
 			booking._write_booking(so, account, "28651110002635", "Booked")
 		clear.assert_called_once_with(so.name)
+		history.assert_called_once()
 		fields = db.set_value.call_args.args[2]
 		self.assertEqual(fields["custom_postex_tracking_number"], "28651110002635")
 		self.assertEqual(fields["custom_postex_account"], "PEX-A")

@@ -56,6 +56,7 @@ class TestUpload(unittest.TestCase):
 		self.verify = stack.enter_context(patch.object(events.parcel_evidence, 'verify', side_effect=lambda cfg, order, *args:
 			{'state': 'covered' if order is self.doc else 'new', 'evidence': []}))
 		self.process = stack.enter_context(patch.object(service, 'process_replacement'))
+		stack.enter_context(patch.object(service.tracking_history, 'record_settlement', return_value=None))
 		self.process.return_value = dict(created=True, sales_order='SO1', invoice='SI1', fee_entry='JE1', fee_amount=179.4)
 
 	def execute(self, check=False):
@@ -72,7 +73,7 @@ class TestUpload(unittest.TestCase):
 		first.update(decision='Add')
 		with self.assertRaisesRegex(ValueError, 'select customer'):
 			self.execute()
-		first.update(customer='C', item_code='IT', qty=1, warehouse='Stores')
+		first.update(customer='C', item_code='IT', qty=1, warehouse='Stores', replacement_reason='Damaged item reshipped')
 		second.update(decision='Skip')
 		self.assertEqual(self.execute()['booked'], 3)
 		self.assertEqual([(c.args[2]['tracking'], c.args[4]) for c in self.process.call_args_list], [('1001', True), ('1001', False)])
@@ -144,7 +145,7 @@ class TestUpload(unittest.TestCase):
 
 	def test_failed_read_back_rolls_back_documents_and_links(self):
 		self.execute(True)
-		self.doc.zero_review[0].update(decision='Add', customer='C', item_code='IT', qty=1, warehouse='Stores')
+		self.doc.zero_review[0].update(decision='Add', customer='C', item_code='IT', qty=1, warehouse='Stores', replacement_reason='Damaged item reshipped')
 		self.doc.zero_review[1].update(decision='Skip')
 		self.verify.side_effect = lambda *a: {'state': 'new'}
 		result = self.execute()

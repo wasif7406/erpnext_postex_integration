@@ -11,6 +11,8 @@
   "customer_name",
   "sales_order",
   "fee",
+  "replacement_of",
+  "replacement_reason",
   "decision",
   "reason",
   "customer",
@@ -71,6 +73,21 @@
    "label": "Decision",
    "options": "\nAdd\nSkip\nExclude",
    "description": "Add books the missing fee or requested replacement, Skip leaves it untouched for this check, and Exclude needs a reason and records it as permanently excluded from settlement posting."
+  },
+  {
+   "fieldname": "replacement_of",
+   "fieldtype": "Link",
+   "label": "Replacement Of",
+   "options": "Sales Order",
+   "depends_on": "eval:doc.decision == 'Add' && !doc.sales_order",
+   "description": "Optional original Sales Order, chosen explicitly by the reviewer. Leave blank for a standalone free parcel; no automatic matching is attempted."
+  },
+  {
+   "fieldname": "replacement_reason",
+   "fieldtype": "Small Text",
+   "label": "Replacement Reason",
+   "depends_on": "eval:doc.decision == 'Add' && !doc.sales_order",
+   "description": "Required to create a new zero-COD replacement order. State why this replacement is being sent."
   },
   {
    "fieldname": "reason",

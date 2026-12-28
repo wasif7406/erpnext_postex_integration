@@ -196,10 +196,27 @@ SALES_ORDER_FIELDS = [
 		"read_only": 1,
 	},
 	{
+		"fieldname": "custom_postex_replacement_of",
+		"label": "Replacement Of",
+		"fieldtype": "Link",
+		"options": "Sales Order",
+		"insert_after": "custom_postex_tracking_number",
+		"read_only": 1,
+		"in_standard_filter": 1,
+		"description": "Original order explicitly selected when this replacement was reviewed. Never inferred automatically.",
+	},
+	{
+		"fieldname": "custom_postex_replacement_reason",
+		"label": "Replacement Reason",
+		"fieldtype": "Small Text",
+		"insert_after": "custom_postex_replacement_of",
+		"read_only": 1,
+	},
+	{
 		"fieldname": "custom_fetch_postex_status",
 		"label": "Fetch PostEx Status",
 		"fieldtype": "Button",
-		"insert_after": "custom_postex_tracking_number",
+		"insert_after": "custom_postex_replacement_reason",
 	},
 	{
 		"fieldname": "custom_postex_pickup_entry",

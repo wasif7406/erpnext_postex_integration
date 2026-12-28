@@ -21,7 +21,9 @@ import types
 import unittest
 from unittest.mock import patch
 
-from postex_integration import replacements
+from postex_integration import replacements, tracking_history
+
+import frappe
 from postex_integration.replacements import ReplacementError
 
 
@@ -113,12 +115,15 @@ class FakeDB:
 
 	def _insert(self, doc):
 		if not doc.get("name"):
-			prefix = {
-				"Sales Order": "SAL-ORD-NEW",
-				"Sales Invoice": "ACC-SINV-NEW",
-				"Journal Entry": "ACC-JV-NEW",
-			}.get(doc.doctype, doc.doctype.upper())
-			doc["name"] = self._next(doc.doctype, prefix)
+			if doc.doctype == "PostEx Tracking Record":
+				doc["name"] = doc.get("record_key")
+			else:
+				prefix = {
+					"Sales Order": "SAL-ORD-NEW",
+					"Sales Invoice": "ACC-SINV-NEW",
+					"Journal Entry": "ACC-JV-NEW",
+				}.get(doc.doctype, doc.doctype.upper())
+				doc["name"] = self._next(doc.doctype, prefix)
 		doc["docstatus"] = 0
 		self._prepare_children(doc)
 		if doc.doctype in ("Sales Order", "Sales Invoice"):
@@ -290,8 +295,11 @@ class FakeDB:
 
 
 class FakeFrappe:
+	PermissionError = PermissionError
+
 	def __init__(self, db):
 		self.db = db
+		self.allow_permission = True
 
 	def get_doc(self, arg, name=None):
 		if isinstance(arg, str):
@@ -320,7 +328,17 @@ class FakeFrappe:
 				if all(row.get(field) == value for field, value in filters.items()):
 					out.append({field: row.get(field) for field in (fields or row.keys())})
 			return out
+		if doctype == "PostEx Tracking Record":
+			out = []
+			for doc in (self.db.docs.get(doctype) or {}).values():
+				if all(doc.get(field) == value for field, value in filters.items()):
+					out.append({field: doc.get(field) for field in (fields or doc.keys())})
+			out.sort(key=lambda r: (str(r.get("first_seen_on") or ""), str(r.get("name") or "")), reverse=True)
+			return out[:int(kwargs.get("limit") or len(out))]
 		raise AssertionError(f"unexpected get_all {doctype}")
+
+	def has_permission(self, doctype, ptype="read", doc=None, **kwargs):
+		return self.allow_permission
 
 	def get_cached_value(self, doctype, name, fieldname):
 		if doctype == "Company" and fieldname == "default_currency":
@@ -369,6 +387,8 @@ def decision(**overrides):
 		"item_code": ITEM,
 		"qty": 1,
 		"warehouse": WAREHOUSE,
+		"replacement_reason": "Damaged item reshipped at no charge",
+		"replacement_of": "",
 	}
 	data.update(overrides)
 	return data
@@ -574,6 +594,8 @@ class ReplacementCase(unittest.TestCase):
 		self.frappe = FakeFrappe(self.db)
 		self.config = Config()
 		self._frappe_patch = patch.object(replacements, "frappe", self.frappe)
+		self._history_frappe_patch = patch.object(tracking_history, "frappe", self.frappe)
+		self._history_frappe_patch.start()
 		self._lock_patch = patch.object(
 			replacements, "_replacement_lock", lambda cfg, tracking: contextlib.nullcontext()
 		)
@@ -582,6 +604,7 @@ class ReplacementCase(unittest.TestCase):
 
 	def tearDown(self):
 		self._lock_patch.stop()
+		self._history_frappe_patch.stop()
 		self._frappe_patch.stop()
 
 	def process(self, order=None, row_data=None, decision_data=None, dry_run=False):
@@ -706,7 +729,7 @@ class TestMissingReplacement(ReplacementCase):
 
 	def test_retry_after_success_refuses_to_create_a_duplicate(self):
 		first = self.process()
-		with self.assertRaisesRegex(ReplacementError, "already use tracking"):
+		with self.assertRaisesRegex(ReplacementError, "already present in tracking history"):
 			self.process(order=None)
 		self.assertEqual(len(self.docs("Sales Order")), 1)
 		self.assertEqual(len(self.docs("Sales Invoice")), 1)
@@ -1066,6 +1089,229 @@ class TestFeeLedger(ReplacementCase):
 		with self.assertRaisesRegex(ReplacementError, "manual reclassification"):
 			self.process(order=None)
 		self.assertEqual(len(self.docs("Journal Entry")), 1)
+
+
+# ---------------------------------------------------------------------------
+# Explicit replacement relation and durable tracking history
+# ---------------------------------------------------------------------------
+class TestReplacementHistory(ReplacementCase):
+	def source_order(self, **overrides):
+		data = {
+			"name": "SAL-ORD-ORIGINAL",
+			"docstatus": 1,
+			"company": "Aqreno Nova",
+			"customer": CUSTOMER,
+			"custom_courier": "PostEx",
+			"custom_postex_account": "PEX-ACC-0054",
+			"custom_postex_tracking_number": "ORIGINAL-TRACK",
+			"custom_postex_status": "Delivered",
+		}
+		data.update(overrides)
+		return self.db.add_existing("Sales Order", data)
+
+	def test_new_replacement_stores_explicit_source_reason_and_existing_evidence(self):
+		source = self.source_order()
+		result = self.process(
+			decision_data=decision(
+				replacement_of=source["name"],
+				replacement_reason="Damaged bulb reshipped at no charge",
+			)
+		)
+		so = self.doc("Sales Order", result["sales_order"])
+		self.assertEqual(so["custom_postex_replacement_of"], source["name"])
+		self.assertEqual(so["custom_postex_replacement_reason"], "Damaged bulb reshipped at no charge")
+		records = self.docs("PostEx Tracking Record")
+		self.assertEqual(len(records), 1)
+		record = records[0]
+		self.assertEqual(record["tracking"], TRACKING)
+		self.assertEqual(record["sales_order"], result["sales_order"])
+		self.assertEqual(record["source_sales_order"], source["name"])
+		self.assertEqual(record["replaces_tracking"], "ORIGINAL-TRACK")
+		self.assertEqual(record["role"], "Replacement")
+		self.assertEqual(record["lifecycle"], "Delivered")
+		self.assertEqual(record["replacement_reason"], "Damaged bulb reshipped at no charge")
+		self.assertEqual(record["expected_collection"], 0)
+		self.assertEqual(record["verified_collection"], 0)
+		self.assertEqual(record["delivery_fee"], 156.0)
+		self.assertEqual(record["delivery_tax"], 23.4)
+		self.assertEqual(record["sales_invoice"], result["invoice"])
+		self.assertEqual(record["fee_entry"], result["fee_entry"])
+		self.assertIn("verified COD 0.00", record["collection_evidence"])
+		self.assertIn(result["fee_entry"], record["cost_evidence"])
+
+	def test_missing_replacement_reason_is_refused_before_creating_documents(self):
+		with self.assertRaisesRegex(ReplacementError, "replacement reason"):
+			self.process(decision_data=decision(replacement_reason="   "))
+		self.assertEqual(self.docs("Sales Order"), [])
+		self.assertEqual(self.docs("Sales Invoice"), [])
+		self.assertEqual(self.docs("Journal Entry"), [])
+
+	def test_source_order_must_exist_match_company_account_and_be_submitted(self):
+		source = self.source_order()
+		for bad, regex in (
+			({"name": "MISSING", "replacement_of": "NO-SUCH-ORDER"}, "does not exist"),
+			({"name": "OTHER-CO", "company": "Other Co"}, "belongs to Other Co"),
+			({"name": "OTHER-ACC", "custom_postex_account": "PEX-OTHER"}, "belongs to PostEx account"),
+			({"name": "DRAFT", "docstatus": 0}, "still a draft"),
+		):
+			data = decision(replacement_of=bad["name"])
+			if bad.get("name") == "MISSING":
+				data["replacement_of"] = bad["replacement_of"]
+			else:
+				self.source_order(**bad)
+			with self.assertRaisesRegex(ReplacementError, regex):
+				self.process(decision_data=data)
+		self.assertNotIn("SAL-ORD-NEW-1", self.db.docs["Sales Order"])
+		self.assertEqual(self.docs("Sales Invoice"), [])
+		self.assertEqual(self.docs("Journal Entry"), [])
+
+	def test_existing_zero_cod_order_is_observed_not_called_an_explicit_replacement(self):
+		so, _ = add_matched(self.db)
+		self.process(order={"name": so["name"]}, decision_data={})
+		record = self.docs("PostEx Tracking Record")[0]
+		self.assertEqual(record["role"], "Observed")
+		self.assertEqual(record["verified_collection"], 0)
+		self.assertEqual(record["sales_invoice"], "ACC-SINV-OLD")
+
+	def test_unauthorised_reviewer_cannot_create_replacement_or_history(self):
+		self.frappe.allow_permission = False
+		with self.assertRaises(frappe.PermissionError):
+			self.process()
+		self.assertEqual(self.docs("Sales Order"), [])
+		self.assertEqual(self.docs("PostEx Tracking Record"), [])
+		self.assertEqual(self.docs("Journal Entry"), [])
+
+	def test_existing_history_blocks_reusing_a_cancelled_tracking_before_any_documents(self):
+		so = self.source_order(name="SAL-ORD-OLD", custom_postex_tracking_number=TRACKING)
+		self.db.docs["Sales Order"][TRACKING] = self.db.add_existing(
+			"Sales Order", {"name": TRACKING, "company": "Aqreno Nova"}
+		)
+		self.db.add_existing(
+			"PostEx Tracking Record",
+			{
+				"name": tracking_history.key_for(self.config, TRACKING),
+				"record_key": tracking_history.key_for(self.config, TRACKING),
+				"tracking": TRACKING,
+				"company": "Aqreno Nova",
+				"postex_account": "PEX-ACC-0054",
+				"sales_order": TRACKING,
+				"lifecycle": "Cancelled",
+				"role": "Initial",
+			},
+		)
+		with self.assertRaisesRegex(ReplacementError, "already present in tracking history"):
+			self.process(order=None)
+		self.assertEqual(len(self.docs("Sales Order")), 2)
+		self.assertEqual(self.docs("Sales Invoice"), [])
+		self.assertEqual(self.docs("Journal Entry"), [])
+
+	def test_settlement_evidence_links_without_new_postings_or_overwriting_first_amount(self):
+		result = self.process(decision_data=decision(replacement_reason="Damaged item reshipped"))
+		before = {dt: len(self.docs(dt)) for dt in ("Sales Order", "Sales Invoice", "Journal Entry")}
+		tracking_history.record_settlement(
+			self.config,
+			TRACKING,
+			sales_order=result["sales_order"],
+			settlement_record="PXSR-EVIDENCE",
+			event="Replacement",
+			collection=0,
+			fee=156.0,
+			tax=23.4,
+			invoice=result["invoice"],
+			fee_entry=result["fee_entry"],
+		)
+		record = self.docs("PostEx Tracking Record")[0]
+		self.assertEqual(record["settlement_record"], "PXSR-EVIDENCE")
+		self.assertEqual(record["delivery_fee"], 156.0)
+		tracking_history.record_settlement(
+			self.config,
+			TRACKING,
+			sales_order=result["sales_order"],
+			settlement_record="PXSR-CORRECTED",
+			event="Replacement",
+			collection=0,
+			fee=160.0,
+			tax=23.4,
+		)
+		record = self.docs("PostEx Tracking Record")[0]
+		self.assertEqual(record["delivery_fee"], 156.0)
+		self.assertEqual(record["settlement_record"], "PXSR-EVIDENCE")
+		self.assertIn("PXSR-CORRECTED", record["collection_evidence"])
+		self.assertIn("was 156.00, later evidence 160.00", record["cost_evidence"])
+		self.assertEqual(
+			{dt: len(self.docs(dt)) for dt in before}, before
+		)
+
+
+class TestTrackingHistoryLifecycle(ReplacementCase):
+	def order(self, name="SAL-ORD-BOOK", **values):
+		data = {
+			"name": name,
+			"docstatus": 1,
+			"company": "Aqreno Nova",
+			"customer": CUSTOMER,
+			"custom_courier": "PostEx",
+			"custom_postex_account": "PEX-ACC-0054",
+			"custom_postex_tracking_number": "",
+		}
+		data.update(values)
+		return self.db.add_existing("Sales Order", data)
+
+	def test_booking_cancellation_and_rebooking_preserve_both_tracking_numbers(self):
+		so = self.order()
+		tracking_history.record_booking(
+			self.config, so, "FIRST-TRACK", reference_number="REF-1",
+			source="manual", expected_collection=4500,
+		)
+		first = self.docs("PostEx Tracking Record")[0]
+		self.assertEqual(first["role"], "Initial")
+		self.assertEqual(first["expected_collection"], 4500)
+		self.assertEqual(first["lifecycle"], "Booked")
+		tracking_history.record_cancellation(
+			self.config, so, "FIRST-TRACK", reason="Customer cancelled", source="manual"
+		)
+		first = self.docs("PostEx Tracking Record")[0]
+		self.assertEqual(first["lifecycle"], "Cancelled")
+		self.assertEqual(first["cancellation_reason"], "Customer cancelled")
+		so["custom_postex_tracking_number"] = None
+		tracking_history.record_booking(
+			self.config, so, "SECOND-TRACK", reference_number="REF-1",
+			source="manual", expected_collection=4500,
+		)
+		first = self.db.docs["PostEx Tracking Record"][tracking_history.key_for(self.config, "FIRST-TRACK")]
+		second = self.db.docs["PostEx Tracking Record"][tracking_history.key_for(self.config, "SECOND-TRACK")]
+		self.assertEqual(first["lifecycle"], "Cancelled")
+		self.assertEqual(first["tracking"], "FIRST-TRACK")
+		self.assertEqual(second["role"], "Rebooking")
+		self.assertEqual(second["replaces_tracking"], "FIRST-TRACK")
+		self.assertEqual(second["sales_order"], so["name"])
+		with self.assertRaisesRegex(tracking_history.TrackingHistoryError, "Cancelled"):
+			tracking_history.record_booking(self.config, so, "FIRST-TRACK", source="manual")
+		with self.assertRaisesRegex(tracking_history.TrackingHistoryError, "already records expected collection"):
+			tracking_history.record_booking(
+				self.config, so, "SECOND-TRACK", source="manual", expected_collection=1,
+			)
+
+	def test_tracking_identity_cannot_move_to_another_order_or_be_silently_replaced(self):
+		first = self.order("SAL-ORD-A")
+		second = self.order("SAL-ORD-B")
+		tracking_history.record_booking(self.config, first, "SHARED-TRACK", source="manual")
+		with self.assertRaisesRegex(tracking_history.TrackingHistoryError, "already recorded for Sales Order"):
+			tracking_history.record_booking(self.config, second, "SHARED-TRACK", source="manual")
+		self.assertEqual(len(self.docs("PostEx Tracking Record")), 1)
+
+	def test_new_record_requires_account_permission(self):
+		so = self.order()
+		self.frappe.allow_permission = False
+		with self.assertRaises(frappe.PermissionError):
+			tracking_history.record_booking(self.config, so, "NO-PERMISSION", source="manual")
+		self.assertEqual(self.docs("PostEx Tracking Record"), [])
+
+	def test_history_store_never_commits_or_posts_documents(self):
+		source = open(tracking_history.__file__, encoding="utf-8").read()
+		self.assertNotRegex(source, r"frappe\.db\.commit\s*\(")
+		self.assertNotIn("Payment Entry", source)
+		self.assertNotIn("Journal Entry", source.replace("fee_entry", ""))
 
 
 class TestSafetyContract(unittest.TestCase):

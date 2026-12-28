@@ -6,7 +6,7 @@ from html import escape
 import frappe
 from frappe.utils import cint, flt, now_datetime
 
-from . import history_setup, settlement_log
+from . import history_setup, settlement_log, tracking_history  # tracking_history: patch seam for upload tests
 from .parcel_upload import ParcelUpload, checked_actions
 from .config import get_account
 from .replacements import process_replacement

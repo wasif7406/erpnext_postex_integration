@@ -9,7 +9,7 @@ from pathlib import Path
 RECONCILING = object()  # A browser cannot supply this server-only identity.
 INPUTS = ('account', 'settlement_file', 'from_date', 'wallet_credits')
 FINAL = ('Applied', 'Applied with Exceptions')
-DECISIONS = ('decision', 'customer', 'item_code', 'qty', 'warehouse', 'reason')
+DECISIONS = ('decision', 'customer', 'item_code', 'qty', 'warehouse', 'reason', 'replacement_of', 'replacement_reason')
 
 
 def digest(doc, path):
@@ -39,6 +39,8 @@ def choices(rows):
 		if row.get('decision') == 'Add' and not key[2]:
 			if not all(row.get(k) for k in ('customer', 'item_code', 'warehouse')) or float(row.get('qty') or 0) <= 0:
 				raise ValueError(f'{key[0]}: select customer, stock item, quantity and warehouse.')
+			if not str(row.get('replacement_reason') or '').strip():
+				raise ValueError(f'{key[0]}: enter a replacement reason before creating a replacement order.')
 		selected[key] = {k: row.get(k) for k in DECISIONS}
 	return selected
 

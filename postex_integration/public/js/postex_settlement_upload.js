@@ -300,6 +300,9 @@ function validate_zero_review(frm) {
 		if (!row.warehouse) {
 			return __("Row {0} ({1}): Warehouse is required for Add without a Sales Order.", [i + 1, label]);
 		}
+		if (!String(row.replacement_reason || "").trim()) {
+			return __("Row {0} ({1}): enter a replacement reason for Add without a Sales Order.", [i + 1, label]);
+		}
 	}
 	return "";
 }

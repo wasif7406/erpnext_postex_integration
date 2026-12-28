@@ -776,7 +776,9 @@ def _verify_delivery(config, order, row, tracking, result, record_status, record
 			if frappe.db.exists('DocType', 'Shopify Order Sync Record'):
 				payment = frappe.db.get_value('Shopify Order Sync Record', {
 					'store': _get(so, 'custom_shopify_store'), 'shopify_order_id': str(_get(so, 'shopify_order_id')),
-				}, ['payment_type', 'cod_amount'], as_dict=True)
+				}, ['payment_type', 'cod_amount', 'status', 'sales_order'], as_dict=True)
+				if payment and (_get(payment, 'status') != 'Verified' or _get(payment, 'sales_order') != _doc_name(so)):
+					raise EvidenceError('Shopify collection is on hold or linked to another order. Verify before settlement.')
 				if payment and (_get(payment, 'payment_type') != 'COD' or not _eq(_get(payment, 'cod_amount'), _get(so, 'grand_total'))):
 					raise EvidenceError('Non-full Shopify COD: reconcile Shopify receipts and courier collection manually.')
 		except EvidenceError:

@@ -1,6 +1,6 @@
 # PostEx Integration — how the app works
 
-**Current-state architecture (BUILD 2026-12-14.1).** This document describes the
+**Current-state architecture (BUILD 2026-12-28.2).** This document describes the
 code as it runs today. The earlier forward-looking draft ("target model",
 "migration plan", "decisions still open") described the build that is now
 delivered; it lives in git history at `680bb11^` if you need the rationale.
@@ -430,12 +430,40 @@ Shopify app for `order_policy.booking_amount`:
 * orders without `custom_shopify_store` keep the old behaviour exactly.
 
 The delivery verifier (`parcel_evidence._verify_delivery`) holds the same
-line for money: when the order's `Shopify Order Sync Record` says the payment
-was not a **full COD** (partial, prepaid or a recorded amount that differs
-from the SO total), the delivery is **not auto-posted as a full COD receipt** —
-the Shopify-collected share and the courier collection must be reconciled by
-hand. A standard full-COD order, and any order booked before the record
-existed, is unaffected.
+line for money: when the order's `Shopify Order Sync Record` is not **Verified
+against this very Sales Order**, or says the payment was not a **full COD**
+(partial, prepaid or a recorded amount that differs from the SO total), the
+delivery is **not auto-posted as a full COD receipt** — the Shopify-collected
+share and the courier collection must be reconciled by hand. A standard
+full-COD order, and any order booked before the record existed, is unaffected.
+Booking itself additionally refuses an order whose COD Shopify has already
+marked paid/collected or whose parcel was already delivered — those need the
+replacement flow, not another parcel.
+
+## 11C. Tracking history and replacements (build 2026-12-28.2)
+
+`tracking_history.py` owns `PostEx Tracking Record`: one row per
+(account, company, tracking number), addressed by a hash key, written only by
+the store module (Desk saves/deletes are refused), never committing or posting
+anything itself — the booking/cancellation/settlement caller owns the
+transaction, so history rolls back with the documents.
+
+| writer | records |
+|---|---|
+| `record_booking` (from `_write_booking`) | identity, role (Initial/Rebooking/Replacement/Observed), reference, expected collection from the booking payload, booking log link |
+| `record_switch` (from sync) | the courier feed itself replacing a tracking: old row → `Superseded`, new row replaces it, nothing inferred |
+| `record_cancellation` (from `cancel_booking`) | `Cancelled` + reason — a cancelled identifier is never rebooked |
+| `record_replacement` (from the zero-COD review) | original order + reason (both explicit, never inferred), original tracking, verified zero collection, invoice and fee-entry links |
+| `record_settlement` (from the CSV upload path) | verified collection, fee/tax, settlement-record/invoice/fee links; a **no-op** when no row exists (legacy orders are not invented backwards) |
+
+Lifecycle moves one way (`Booked → Cancelled/Delivered/Returned → Superseded`);
+a cancelled tracking number is never reused. Amounts: the first evidence wins,
+a later conflicting figure is appended to the evidence text, and
+`expected_collection` conflicts raise instead of overwriting. When PostEx has
+accepted a parcel but the history store refuses it, the order is parked
+(`custom_postex_booking_doubt`) and nothing retries; when the store is merely
+*unavailable*, the tracking number is still written to the order first — that
+is the idempotency guard — and the evidence is rebuilt later.
 
 ## 11B. What the booking sends as text
 
@@ -472,15 +500,20 @@ existed, is unaffected.
 | file | lines | job |
 |---|---|---|
 | `stock.py` | 1,226 | pickup / delivery / invoice / return / terminal documents |
-| `booking.py` | 924 | create, cancel, link a PostEx booking; `po_no` bridge |
+| `booking.py` | 1,170 | create, cancel, link a PostEx booking; `po_no` bridge |
 | `order_text.py` | 39 | `orderDetail` / parcel-note text (frappe-free, unit-tested) |
 | `sync.py` | 855 | feed pull, status mapping, cursors, run record |
 | `api.py` | 843 | whitelisted endpoints (buttons, manual actions, CSV upload) |
 | `settlement.py` | 660 | charges, withheld tax, payout, `payment_state` consumers |
 | `fields.py` | 419 | custom-field definitions (created only when missing) |
+| `tracking_history.py` | 788 | `PostEx Tracking Record` store: identity, lifecycle, evidence (Priority 4) |
+| `replacements.py` | 830 | zero-COD replacement orders (reason + explicit original) |
 | `settlement_log.py` | 375 | Settlement Logs CSV parse + reconcile |
 | `utils.py` | 362 | `claim_field`, quarantine, failure rows, mapping helpers |
 | `config.py` | 356 | account resolution + role → account/warehouse mapping |
+| `parcel_evidence.py` | 1,519 | per-parcel posting evidence and guards |
+| `parcel_upload.py` | 159 | CSV upload per-row orchestration |
+| `upload_service.py` / `upload_review.py` | 174 / ~120 | settlement-upload Check/Apply service and review decisions |
 | `tasks.py` | 337 | cron entry points, per-account file locks |
 | `migrate.py` | 310 | legacy `PostEx Settings` import, default provisioning |
 | `constants.py` | 265 | status vocabulary, code maps, per-run limits |

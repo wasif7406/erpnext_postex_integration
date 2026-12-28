@@ -27,6 +27,7 @@ from .client import PostExClient
 from .config import account_for_document, account_is_default, config_for_document
 from .constants import POSTEX_COURIER
 from .exceptions import PostExAPIError, PostExConfigError
+from .tracking_history import TrackingHistoryError
 from .gates import REVIEW_FIELD, auto_booking_blocker
 from .order_text import order_detail_text, parcel_note_text
 from .utils import dump_snippet, existing_invoice, log_error, map_status, norm
@@ -160,15 +161,9 @@ def _book_order(so, account, source, result) -> dict:
 		return _fail(so, result, f"tracking {tracking} is already used by {clash}", source)
 
 	status = map_status(dist.get("transactionStatus")) or "Booked"
-	_write_booking(so, account_doc, tracking, status)
-	_log(so, account_doc.name, reference, "Success", payload, dist, None, source)
-	so.add_comment(
-		text=f"PostEx booking created ({source}): {tracking} on account {account_doc.name}",
-		comment_email=None,
+	return _confirm_booking(
+		so, account_doc, tracking, status, payload, reference, source, result, response=dist
 	)
-
-	result.update({"ok": 1, "tracking": tracking, "status": status, "reference": reference})
-	return result
 
 
 # ---------------------------------------------------------------------------
@@ -214,31 +209,19 @@ def _handle_post_failure(so, account_doc, client, payload, reference, exc, sourc
 			return _fail(so, result, f"tracking {tracking} is already used by {clash}", source)
 
 		status = map_status(found.get("transactionStatus")) or "Booked"
-		_write_booking(so, account_doc, tracking, status)
-		_log(
+		return _confirm_booking(
 			so,
-			account_doc.name,
-			reference,
-			"Success",
+			account_doc,
+			tracking,
+			status,
 			payload,
-			found,
-			f"recovered after: {str(exc)[:200]}",
+			reference,
 			source,
+			result,
+			response=found,
+			recovered=True,
+			recovered_from=str(exc),
 		)
-		so.add_comment(
-			text=f"PostEx booking recovered after an API error ({source}): {tracking}",
-			comment_email=None,
-		)
-		result.update(
-			{
-				"ok": 1,
-				"tracking": tracking,
-				"status": status,
-				"reference": reference,
-				"recovered": True,
-			}
-		)
-		return result
 
 	_log(so, account_doc.name, reference, "Unconfirmed", payload, None, str(exc), source)
 	return _park_in_doubt(so, account_doc, reference, source, result)
@@ -320,7 +303,150 @@ def _tracking_owner(account_doc, tracking, sales_order):
 	)
 
 
-def _write_booking(so, account_doc, tracking, status):
+def _confirm_booking(
+	so, account_doc, tracking, status, payload, reference, source, result,
+	*, response=None, recovered=False, recovered_from=""
+):
+	"""Persist local proof after PostEx has already accepted the parcel.
+
+	A history/permission refusal must leave the order parked for a human, not
+	retryable by a sweep. If only the history store is unavailable, the tracking
+	number itself is preserved first: it is the local idempotency guard and stops
+	a second parcel while sync/settlement can rebuild the missing evidence.
+	"""
+	try:
+		_write_booking(
+			so,
+			account_doc,
+			tracking,
+			status,
+			source=source,
+			reference=reference,
+			expected_collection=(payload or {}).get("invoicePayment"),
+		)
+	except (TrackingHistoryError, frappe.PermissionError) as exc:
+		# Nothing was written to the Sales Order: the tracking record refused
+		# ownership/reuse, or the caller is not allowed to see its evidence.
+		_log(
+			so, account_doc.name, reference, "Unconfirmed", payload, response,
+			f"tracking history refused: {str(exc)[:300]}", source, tracking=tracking,
+		)
+		try:
+			frappe.db.set_value(
+				"Sales Order", so.name,
+				{
+					"custom_postex_booking_doubt": 1,
+					"custom_postex_account": account_doc.name,
+					"custom_courier": POSTEX_COURIER,
+				},
+			)
+			frappe.db.commit()
+		except Exception:
+			log_error("PostEx booking park failed", frappe.get_traceback(), "Sales Order", so.name)
+		so.add_comment(
+			text=(
+				f"PostEx booking confirmed at courier ({tracking}) but tracking history was "
+				f"refused: {exc}. Booking is parked for review and must not be retried blindly."
+			),
+			comment_email=None,
+		)
+		result.update(
+			{
+				"ok": 0, "doubt": 1, "tracking": tracking, "reference": reference,
+				"error": (
+					f"PostEx created tracking {tracking}, but local history refused it: {exc}. "
+					"Do not book again; check the reference at PostEx and resolve the parked order."
+				),
+			}
+		)
+		return result
+	except Exception as exc:
+		log_error(
+			"PostEx tracking history failed after remote booking",
+			f"{so.name}\n{tracking}\n{frappe.get_traceback()}",
+			"Sales Order", so.name,
+		)
+		try:
+			# Preserve the parcel identifier even when the audit table is
+			# temporarily unavailable. This is what prevents a blind rebooking.
+			_write_booking_fields(so, account_doc, tracking, status)
+			frappe.db.commit()
+		except Exception:
+			log_error(
+				"PostEx could not preserve tracking after remote booking",
+				f"{so.name}\n{tracking}\n{frappe.get_traceback()}",
+				"Sales Order", so.name,
+			)
+			try:
+				frappe.db.rollback()
+				frappe.db.set_value(
+					"Sales Order", so.name,
+					{
+						"custom_postex_booking_doubt": 1,
+						"custom_postex_account": account_doc.name,
+						"custom_courier": POSTEX_COURIER,
+					},
+				)
+				frappe.db.commit()
+			except Exception:
+				log_error("PostEx booking park failed", frappe.get_traceback(), "Sales Order", so.name)
+			_log(
+				so, account_doc.name, reference, "Unconfirmed", payload, response,
+				f"history and local tracking write failed: {str(exc)[:240]}", source, tracking=tracking,
+			)
+			result.update(
+				{
+					"ok": 0, "doubt": 1, "tracking": tracking, "reference": reference,
+					"error": (
+						f"PostEx accepted tracking {tracking}, but local tracking/history could not be saved. "
+						"Do not book again; verify the reference at PostEx and resolve the parked order."
+					),
+				}
+			)
+			return result
+		_log(
+			so, account_doc.name, reference, "Success", payload, response,
+			f"booking confirmed but tracking history failed: {str(exc)[:240]}", source,
+			tracking=tracking,
+		)
+		so.add_comment(
+			text=(
+				f"PostEx booking confirmed ({tracking}) but tracking history could not be saved; "
+				"the tracking number was preserved to prevent another booking."
+			),
+			comment_email=None,
+		)
+		result.update(
+			{
+				"ok": 1, "tracking": tracking, "status": status, "reference": reference,
+				"history_warning": str(exc)[:300],
+			}
+		)
+		if recovered:
+			result["recovered"] = True
+		return result
+
+	err = f"recovered after: {str(recovered_from)[:200]}" if recovered else None
+	_log(so, account_doc.name, reference, "Success", payload, response, err, source, tracking=tracking)
+	if recovered:
+		so.add_comment(
+			text=f"PostEx booking recovered after an API error ({source}): {tracking}",
+			comment_email=None,
+		)
+	else:
+		so.add_comment(
+			text=f"PostEx booking created ({source}): {tracking} on account {account_doc.name}",
+			comment_email=None,
+		)
+	result.update(
+		{"ok": 1, "tracking": tracking, "status": status, "reference": reference}
+	)
+	if recovered:
+		result["recovered"] = True
+	return result
+
+
+def _write_booking_fields(so, account_doc, tracking, status):
 	frappe.db.set_value(
 		"Sales Order",
 		so.name,
@@ -338,6 +464,25 @@ def _write_booking(so, account_doc, tracking, status):
 	# answers the question a risk/product gate left on the order. Do not leave
 	# an old "held for review" reason on a parcel that is already booked.
 	clear_review(so.name)
+
+
+def _write_booking(
+	so, account_doc, tracking, status, *, source=None, reference=None, expected_collection=None
+):
+	# Record the identity before writing it on the Sales Order. A duplicate /
+	# cancelled identifier is refused before the local order can claim it.
+	from . import tracking_history
+
+	tracking_history.record_booking(
+		account_doc,
+		so,
+		tracking,
+		reference_number=reference or so.get("shopify_order_number") or so.get("po_no"),
+		source=source,
+		expected_collection=expected_collection,
+		lifecycle=status if status in ("Delivered", "Returned") else "Booked",
+	)
+	_write_booking_fields(so, account_doc, tracking, status)
 
 
 def clear_booking_doubt(sales_order, source="manual") -> dict:
@@ -486,6 +631,45 @@ def _cancel_booking(so, account=None, reason=None, source="manual") -> dict:
 			note = "PostEx has no record of this tracking number (already cancelled there)."
 		else:
 			return _fail(so, result, str(exc)[:250], source)
+
+	try:
+		from . import tracking_history
+
+		tracking_history.record_cancellation(
+			account_doc, so, tracking, reason=reason, source=source
+		)
+	except Exception as exc:
+		# PostEx already cancelled the parcel. Keep the local tracking number on
+		# the order so no sweep can book it again; a retry will find PostEx's 404
+		# and finish clearing it once the history store is available.
+		log_error(
+			"PostEx tracking history failed after remote cancellation",
+			f"{so.name}\n{tracking}\n{frappe.get_traceback()}",
+			"Sales Order", so.name,
+		)
+		_log(
+			so, account_doc.name, reference, "Cancelled", {"trackingNumber": tracking},
+			None, f"remote cancelled but tracking history failed: {str(exc)[:240]}",
+			source, remarks=reason, tracking=tracking,
+		)
+		so.add_comment(
+			text=(
+				f"PostEx booking {tracking} was cancelled at the courier, but local history "
+				f"could not be saved: {exc}. The order keeps its tracking number; retry the "
+				"cancellation rather than booking a new parcel."
+			),
+			comment_email=None,
+		)
+		result.update(
+			{
+				"ok": 0, "account": account_doc.name, "tracking": tracking,
+				"error": (
+					f"PostEx cancelled {tracking}, but tracking history failed: {exc}. "
+					"Do not book again; retry the cancellation."
+				),
+			}
+		)
+		return result
 
 	stamp = now_datetime()
 	frappe.db.set_value(

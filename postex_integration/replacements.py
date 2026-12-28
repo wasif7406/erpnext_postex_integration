@@ -82,6 +82,11 @@ def process_replacement(config, order, row, decision, dry_run=False):
 	``frappe.db.commit``.
 	"""
 	dry = bool(dry_run) or bool(cint(getattr(config, "dry_run", 0)))
+	from . import tracking_history
+
+	tracking_history.assert_authorized(
+		config, str(order.get("name") or "") if hasattr(order, "get") else None
+	)
 	ctx = _validated_context(config, row)
 
 	selection = None
@@ -179,6 +184,27 @@ def _validated_selection(config, decision):
 			raise ReplacementError(f"Select a {label} for the replacement.")
 	if qty <= 0:
 		raise ReplacementError("Replacement quantity must be greater than zero.")
+	reason = str(decision.get("replacement_reason") or "").strip()
+	if not reason:
+		raise ReplacementError("Enter a replacement reason before creating a replacement order.")
+	source_name = str(decision.get("replacement_of") or "").strip()
+	source = None
+	if source_name:
+		if not frappe.db.exists("Sales Order", source_name):
+			raise ReplacementError(f"The selected original Sales Order {source_name} does not exist.")
+		source = frappe.get_doc("Sales Order", source_name)
+		if source.get("company") != config.company:
+			raise ReplacementError(
+				f"Original Sales Order {source_name} belongs to {source.get('company') or 'no company'}, "
+				f"not {config.company}."
+			)
+		if cint(source.get("docstatus")) == 0:
+			raise ReplacementError(f"Original Sales Order {source_name} is still a draft.")
+		if source.get("custom_postex_account") and source.get("custom_postex_account") != config.name:
+			raise ReplacementError(
+				f"Original Sales Order {source_name} belongs to PostEx account "
+				f"{source.get('custom_postex_account')}, not {config.name}."
+			)
 
 	customer_doc = _load_required("Customer", customer, "customer")
 	if cint(customer_doc.get("disabled")):
@@ -215,6 +241,9 @@ def _validated_selection(config, decision):
 		"stock_uom": uom,
 		"qty": flt(qty),
 		"warehouse": warehouse,
+		"replacement_reason": reason,
+		"replacement_of": source_name,
+		"source_tracking": _tracking_key(source.get("custom_postex_tracking_number")) if source else "",
 	}
 
 
@@ -249,6 +278,12 @@ def _process_locked(config, order, ctx, selection, dry):
 	if order is not None:
 		return _process_matched(config, order, ctx, dry)
 
+	from . import tracking_history
+
+	try:
+		tracking_history.assert_tracking_unused(config, ctx["tracking"])
+	except tracking_history.TrackingHistoryError as exc:
+		raise ReplacementError(str(exc)) from exc
 	existing = _existing_tracking_orders(config, ctx["tracking"])
 	if existing:
 		names = ", ".join(str(row.get("name")) for row in existing)
@@ -286,6 +321,16 @@ def _process_locked(config, order, ctx, selection, dry):
 		invoice_name=invoice.name,
 		dry=False,
 	)
+	_record_history(
+		config,
+		so,
+		ctx,
+		invoice=invoice.name,
+		fee_entry=fee_entry,
+		replacement_of=selection.get("replacement_of"),
+		reason=selection.get("replacement_reason"),
+		source_tracking=selection.get("source_tracking"),
+	)
 	return _result(so.name, invoice.name, fee_entry, fee_amount, True)
 
 
@@ -313,7 +358,32 @@ def _process_matched(config, order, ctx, dry):
 		invoice_name=invoice.name,
 		dry=dry,
 	)
+	if not dry:
+		_record_history(
+			config,
+			so,
+			ctx,
+			invoice=invoice.name,
+			fee_entry=fee_entry,
+		)
 	return _result(so.name, invoice.name, fee_entry, fee_amount, False)
+
+
+def _record_history(config, so, ctx, **evidence):
+	from . import tracking_history
+
+	try:
+		tracking_history.record_replacement(
+			config,
+			so,
+			ctx["tracking"],
+			reference_number=ctx["ref"],
+			fee=ctx["fee"],
+			tax=ctx["gst"],
+			**evidence,
+		)
+	except tracking_history.TrackingHistoryError as exc:
+		raise ReplacementError(str(exc)) from exc
 
 
 def _result(sales_order, invoice, fee_entry, fee_amount, created):
@@ -744,6 +814,8 @@ def _create_order(config, ctx, selection):
 			"custom_postex_status_changed_on": date,
 			"custom_postex_delivered_on": date,
 			"custom_postex_tracking_number": ctx["tracking"],
+			"custom_postex_replacement_of": selection.get("replacement_of") or None,
+			"custom_postex_replacement_reason": selection.get("replacement_reason"),
 			"custom_postex_delivery_fee": ctx["fee"],
 			"custom_postex_delivery_tax": ctx["gst"],
 			"items": [item],

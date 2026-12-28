@@ -418,6 +418,37 @@ Review proposed postings and exceptions. For each unresolved zero-COD delivery, 
 
 Recovery of missed bookings is separately opt-in via site setting `postex_enable_booking_recovery=1`. Keep it off until historical unbooked orders and account assignments have been reviewed. It also requires an enabled, syncing, auto-booking account outside dry-run mode.
 
+### 4.4 Tracking history, rebooking and replacements (build 2026-12-28.2)
+
+A Sales Order carries only its *current* tracking number, and a cancellation clears it before
+a rebooking. `PostEx Tracking Record` keeps what that erases: one deterministic record per
+(account, company, tracking number), written only through `postex_integration.tracking_history`
+— booking, cancellation, sync switch and settlement attach evidence to it; Desk edits and
+deletes are refused, and it posts and commits nothing.
+
+- **Rebooking:** cancelling a booking and booking again keeps *both* tracking numbers, linked
+  through the chain (`replaces_tracking`). A cancelled or active identifier is never reused for
+  a different booking; a second parcel for the same order requires a new replacement order, not
+  a fresh booking on the old one.
+- **Replacements:** a zero-COD **Add** in the settlement review now records an explicit
+  **replacement reason** (required) and, when the reviewer selects one, the **original Sales
+  Order** (`custom_postex_replacement_of` / `custom_postex_replacement_reason`, read-only on
+  the order). The original is never inferred: the reviewer states it. The replacement record
+  keeps the original order, the reason, the original tracking it replaces, and links to the
+  verified zero-value invoice and the posted fee entry.
+- **Evidence:** `expected_collection` is what the booking payload told the courier to collect;
+  `verified_collection` and fee/tax figures come from the already-posted settlement row and
+  invoice/fee links. A conflicting later figure is appended as a note, never silently
+  overwritten — the first evidence stays visible.
+- **Failure safety:** if PostEx accepts a parcel but the history store refuses it (ownership or
+  reuse conflict), the order is parked for review and nothing retries. If the history store is
+  merely unavailable, the tracking number is still written on the order first — that is the
+  idempotency guard that prevents a second parcel — and evidence is rebuilt later.
+
+Migrate to create the table; no history is imported and nothing is posted. Existing orders get
+tracking history from their next booking, cancellation or settlement event; the button
+**PostEx Tracking History** on a submitted Sales Order lists its records.
+
 ## 5. Auto booking
 
 Off by default. When on, a submitted Sales Order whose courier is blank or `PostEx`, that has

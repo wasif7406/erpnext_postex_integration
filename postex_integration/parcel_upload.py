@@ -102,6 +102,24 @@ class ParcelUpload:
 					detail['outcome'] = 'replacement_verified'
 			else:
 				guard.finish()
+			if detail.get('outcome') != 'excluded':
+				from . import tracking_history
+
+				entry = self.review.rows[zero] if event == 'Replacement' else {}
+				tracking_history.record_settlement(
+					config,
+					guard.tracking,
+					sales_order=entry.get('sales_order') or (order or {}).get('name'),
+					settlement_record=guard.name,
+					event=event,
+					collection=row.get('cod') if event in ('Delivery', 'Replacement') else 0,
+					fee=row.get('fee'),
+					tax=row.get('gst'),
+					invoice=entry.get('invoice')
+					or (order or {}).get('custom_postex_sales_invoice'),
+					fee_entry=entry.get('fee_entry')
+					or (order or {}).get('custom_postex_charges_entry'),
+				)
 			frappe.db.commit()
 			detail['record'] = guard.name
 			return outcome
