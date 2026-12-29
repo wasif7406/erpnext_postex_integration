@@ -5,7 +5,7 @@ from decimal import Decimal
 import frappe
 
 from . import parcel_store
-from .parcel_events import Event, ReviewRequired, event_type
+from .parcel_events import Event, ReviewRequired, event_type, record_tracking_evidence
 from .settlement_log import payment_state
 
 
@@ -18,6 +18,38 @@ def amount(row):
 	"""Signed expected net for the CSV parcel, not necessarily a new payment."""
 	total = row['cod'] if event_type(row) == 'Delivery' else 0
 	return round(total - sum(row[k] for k in ('fee', 'gst', 'itwh', 'stwh')), 2)
+
+
+def _sales_order_link(order, field):
+	"""Read a link from the order snapshot, else from the fresh Sales Order."""
+	order = order or {}
+	value = order.get(field) if hasattr(order, 'get') else getattr(order, field, None)
+	if value:
+		return value
+	name = order.get('name') if hasattr(order, 'get') else getattr(order, 'name', None)
+	if not name:
+		return None
+	return frappe.db.get_value('Sales Order', name, field) or None
+
+
+def _posted_fee_entry(order, result, sizes, event, entry):
+	"""Journal Entry created (or adopted) by the posting just performed."""
+	if entry.get('fee_entry'):
+		return entry['fee_entry']
+	if event == 'Return':
+		new_entries = (result.get('return_costs') or [])[sizes['return_costs']:]
+		if new_entries:
+			return new_entries[-1]
+		return _sales_order_link(order, 'custom_postex_return_charges_entry')
+	new_entries = (result.get('charges_entries') or [])[sizes['charges_entries']:]
+	if new_entries:
+		return new_entries[-1]
+	return _sales_order_link(order, 'custom_postex_charges_entry')
+
+
+def _covered_fee_entry(order, event):
+	field = 'custom_postex_return_charges_entry' if event == 'Return' else 'custom_postex_charges_entry'
+	return _sales_order_link(order, field)
 
 
 def proposal(guard):
@@ -65,6 +97,11 @@ class ParcelUpload:
 			if guard.covered:
 				if not dry_run:
 					guard.finish()
+					if not guard.excluded:
+						record_tracking_evidence(
+							config, guard, order, row, event,
+							fee_entry=_covered_fee_entry(order, event),
+						)
 					frappe.db.commit()
 					detail['record'] = guard.name
 				if guard.excluded:
@@ -103,22 +140,11 @@ class ParcelUpload:
 			else:
 				guard.finish()
 			if detail.get('outcome') != 'excluded':
-				from . import tracking_history
-
 				entry = self.review.rows[zero] if event == 'Replacement' else {}
-				tracking_history.record_settlement(
-					config,
-					guard.tracking,
-					sales_order=entry.get('sales_order') or (order or {}).get('name'),
-					settlement_record=guard.name,
-					event=event,
-					collection=row.get('cod') if event in ('Delivery', 'Replacement') else 0,
-					fee=row.get('fee'),
-					tax=row.get('gst'),
-					invoice=entry.get('invoice')
-					or (order or {}).get('custom_postex_sales_invoice'),
-					fee_entry=entry.get('fee_entry')
-					or (order or {}).get('custom_postex_charges_entry'),
+				record_tracking_evidence(
+					config, guard, order, row, event,
+					invoice=entry.get('invoice'),
+					fee_entry=_posted_fee_entry(order, result, sizes, event, entry),
 				)
 			frappe.db.commit()
 			detail['record'] = guard.name

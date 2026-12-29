@@ -286,7 +286,7 @@ def reconcile_account(account: str, limit: int = MAX_PAYMENT_STATUS_CALLS) -> di
 		links = ("charges_entries", "payments", "already_settled")
 		link_sizes = {key: len(result.get(key) or []) for key in links}
 		try:
-			from .parcel_events import posting
+			from .parcel_events import posting, record_tracking_evidence
 
 			with posting(config, order, row, "Delivery", source="API") as event:
 				if event.covered:
@@ -302,6 +302,30 @@ def reconcile_account(account: str, limit: int = MAX_PAYMENT_STATUS_CALLS) -> di
 						result=result,
 					)
 					event.finish()
+			# The guard has finished (and claimed its settlement record name);
+			# attach derived history evidence in the same transaction.
+			new_charges = (result.get("charges_entries") or [])[
+				link_sizes["charges_entries"]:
+			]
+			fee_entry = (
+				new_charges[-1]
+				if new_charges
+				else (
+					frappe.db.get_value(
+						"Sales Order", order.name, "custom_postex_charges_entry"
+					)
+					or order.get("custom_postex_charges_entry")
+				)
+			)
+			record_tracking_evidence(
+				config,
+				event,
+				order,
+				row,
+				"Delivery",
+				invoice=invoice_name,
+				fee_entry=fee_entry,
+			)
 			# Commit before counting it: coverage and accounting commit together.
 			frappe.db.commit()
 		except Exception as exc:

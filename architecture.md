@@ -1,6 +1,6 @@
 # PostEx Integration — how the app works
 
-**Current-state architecture (BUILD 2026-12-28.2).** This document describes the
+**Current-state architecture (BUILD 2026-12-29.1).** This document describes the
 code as it runs today. The earlier forward-looking draft ("target model",
 "migration plan", "decisions still open") described the build that is now
 delivered; it lives in git history at `680bb11^` if you need the rationale.
@@ -422,8 +422,7 @@ raw `grand_total` as `invoicePayment`. It reloads the order under the
 and cancellations, so a stale pre-lock snapshot is discarded) and asks the
 Shopify app for `order_policy.booking_amount`:
 
-* the amount matches the **verified Shopify payment** — the full total for
-  COD, `0` for prepaid, the outstanding part for a partial payment;
+* only the verified full COD total is accepted; PostEx alone determines payment;
 * a missing/older Shopify app, an unverified or changed Order Sync Record, a
   non-PKR order, a moved order or a non-courier processing owner raises
   `PostExConfigError`: the booking **fails closed** instead of guessing;
@@ -436,11 +435,9 @@ against this very Sales Order**, or says the payment was not a **full COD**
 delivery is **not auto-posted as a full COD receipt** — the Shopify-collected
 share and the courier collection must be reconciled by hand. A standard
 full-COD order, and any order booked before the record existed, is unaffected.
-Booking itself additionally refuses an order whose COD Shopify has already
-marked paid/collected or whose parcel was already delivered — those need the
-replacement flow, not another parcel.
+PostEx delivery or payout evidence blocks rebooking independently of Shopify financial status.
 
-## 11C. Tracking history and replacements (build 2026-12-28.2)
+## 11C. Tracking history and replacements (build 2026-12-29.1)
 
 `tracking_history.py` owns `PostEx Tracking Record`: one row per
 (account, company, tracking number), addressed by a hash key, written only by
@@ -454,7 +451,7 @@ transaction, so history rolls back with the documents.
 | `record_switch` (from sync) | the courier feed itself replacing a tracking: old row → `Superseded`, new row replaces it, nothing inferred |
 | `record_cancellation` (from `cancel_booking`) | `Cancelled` + reason — a cancelled identifier is never rebooked |
 | `record_replacement` (from the zero-COD review) | original order + reason (both explicit, never inferred), original tracking, verified zero collection, invoice and fee-entry links |
-| `record_settlement` (from the CSV upload path) | verified collection, fee/tax, settlement-record/invoice/fee links; a **no-op** when no row exists (legacy orders are not invented backwards) |
+| `record_settlement` (polling and CSV Apply, including verified covered events) | verified collection, fee/tax, settlement-record/invoice/fee links; a **no-op** when no row exists (legacy orders are not invented backwards) |
 
 Lifecycle moves one way (`Booked → Cancelled/Delivered/Returned → Superseded`);
 a cancelled tracking number is never reused. Amounts: the first evidence wins,

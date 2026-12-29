@@ -423,7 +423,7 @@ Recovery of missed bookings is separately opt-in via site setting `postex_enable
 A Sales Order carries only its *current* tracking number, and a cancellation clears it before
 a rebooking. `PostEx Tracking Record` keeps what that erases: one deterministic record per
 (account, company, tracking number), written only through `postex_integration.tracking_history`
-— booking, cancellation, sync switch and settlement attach evidence to it; Desk edits and
+— booking, cancellation, sync switches, manual linking, payment polling and verified CSV outcomes attach evidence to it; Desk edits and
 deletes are refused, and it posts and commits nothing.
 
 - **Rebooking:** cancelling a booking and booking again keeps *both* tracking numbers, linked
@@ -503,8 +503,7 @@ or `default_order_detail` already contains it.
 When the Sales Order belongs to a Shopify store (`custom_shopify_store`), the parcel's
 `invoicePayment` is **not** the raw order total. The app reloads the order under the
 booking lock and asks the Shopify connector for the verified collection amount: the full
-total for COD, `0` for a prepaid order, and only the outstanding part when the customer
-already paid something in Shopify. If the Shopify app is missing or old, the order is
+verified COD total only. PostEx owns collection and settlement; non-COD methods require review. If the Shopify app is missing or old, the order is
 unverified, changed, held for review, non-PKR or already moved, booking **refuses** with
 a configuration error — it never guesses. Orders without a Shopify store behave exactly
 as before.

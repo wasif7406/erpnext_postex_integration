@@ -232,6 +232,121 @@ class TestAmbiguousBooking(unittest.TestCase):
 		self.assertEqual(result["checked"], 0)
 
 
+class TestTrackingConflict(unittest.TestCase):
+	def _so(self):
+		so = FakeDoc(
+			name="SAL-ORD-2026-0001",
+			company="Aqreno Nova",
+			docstatus=1,
+			custom_courier="",
+			custom_postex_tracking_number="",
+			custom_postex_booking_cancelled=0,
+			custom_postex_booking_doubt=0,
+		)
+		so.add_comment = MagicMock()
+		return so
+
+	def _run_success(self, so, db, log):
+		account = FakeRow(name="PEX-A", enabled=1)
+		client = MagicMock()
+		client.add_order.return_value = {
+			"trackingNumber": "28651110009999",
+			"transactionStatus": "Booked",
+		}
+		result = {"ok": 0, "so": so.name, "account": None, "source": "manual"}
+		with (
+			patch.object(booking, "account_for_document", return_value=account),
+			patch.object(booking, "_successful_booking", return_value=None),
+			patch.object(booking, "config_for_document", return_value=SimpleNamespace(dry_run=0)),
+			patch.object(booking, "build_payload", return_value=({}, "REF-1")),
+			patch.object(booking, "PostExClient", return_value=client),
+			patch.object(booking, "_tracking_owner", return_value="SAL-ORD-2026-0002"),
+			patch.object(booking, "_log", side_effect=log),
+			patch.object(booking.frappe, "db", db, create=True),
+			patch.object(booking, "_confirm_booking") as confirm,
+		):
+			out = booking._book_order(so, "PEX-A", "manual", result)
+		confirm.assert_not_called()
+		return out
+
+	def test_successful_response_with_another_orders_tracking_is_parked_not_retried(self):
+		so = self._so()
+		db = MagicMock()
+		log = MagicMock()
+		out = self._run_success(so, db, log)
+		db.set_value.assert_called_once()
+		self.assertEqual(db.set_value.call_args.args[0:2], ("Sales Order", so.name))
+		fields = db.set_value.call_args.args[2]
+		self.assertEqual(fields["custom_postex_booking_doubt"], 1)
+		self.assertEqual(fields["custom_postex_account"], "PEX-A")
+		self.assertEqual(fields["custom_courier"], "PostEx")
+		self.assertEqual(out["doubt"], 1)
+		self.assertEqual(out["ok"], 0)
+		self.assertIn("28651110009999", out["error"])
+		self.assertIn("SAL-ORD-2026-0002", out["error"])
+		self.assertIn("NOT be retried", out["error"])
+		self.assertNotIn("custom_postex_tracking_number", fields)
+		# The Booking Log records it as unconfirmed (no Success, no retryable Failed).
+		self.assertEqual(log.call_args.args[3], "Unconfirmed")
+		self.assertEqual(log.call_args.kwargs["tracking"], "28651110009999")
+
+	def test_conflicted_order_is_skipped_by_a_later_sweep(self):
+		so = self._so()
+		so["custom_postex_booking_doubt"] = 1
+		result = {"ok": 0, "so": so.name, "account": None, "source": "sweep"}
+		with (
+			patch.object(booking, "account_for_document", return_value=SimpleNamespace(name="PEX-A")),
+			patch.object(booking, "PostExClient") as client,
+		):
+			out = booking._book_order(so, "PEX-A", "sweep", result)
+		client.assert_not_called()
+		self.assertEqual(out["ok"], 0)
+		self.assertIn("unconfirmed", out["error"].lower())
+
+	def _run_ambiguous(self, so, db, log, found):
+		exc = booking.PostExAPIError("timeout")
+		exc.ambiguous = True
+		account = SimpleNamespace(name="PEX-A")
+		result = {"ok": 0, "so": so.name, "account": "PEX-A", "source": "sweep", "reference": "REF-1"}
+		with (
+			patch.object(booking, "_find_existing_booking", return_value=found),
+			patch.object(booking, "_tracking_owner", return_value="SAL-ORD-2026-0002"),
+			patch.object(booking, "_log", side_effect=log),
+			patch.object(booking, "_confirm_booking") as confirm,
+			patch.object(booking.frappe, "db", db, create=True),
+		):
+			out = booking._handle_post_failure(so, account, MagicMock(), {}, "REF-1", exc, "sweep", result)
+		confirm.assert_not_called()
+		return out
+
+	def test_ambiguous_recovery_with_another_orders_tracking_is_parked_not_adopted(self):
+		so = self._so()
+		db = MagicMock()
+		log = MagicMock()
+		found = {"trackingNumber": "28651110009999", "transactionStatus": "Booked"}
+		out = self._run_ambiguous(so, db, log, found)
+		db.set_value.assert_called_once()
+		fields = db.set_value.call_args.args[2]
+		self.assertEqual(fields["custom_postex_booking_doubt"], 1)
+		self.assertNotIn("custom_postex_tracking_number", fields)
+		self.assertEqual(out["doubt"], 1)
+		self.assertIn("SAL-ORD-2026-0002", out["error"])
+		self.assertIn("NOT be retried", out["error"])
+		self.assertEqual(log.call_args.args[3], "Unconfirmed")
+
+	def test_ambiguous_recovery_without_tracking_stays_unconfirmed(self):
+		so = self._so()
+		db = MagicMock()
+		log = MagicMock()
+		found = {"trackingNumber": "", "transactionStatus": "Booked"}
+		out = self._run_ambiguous(so, db, log, found)
+		db.set_value.assert_called_once()
+		self.assertEqual(db.set_value.call_args.args[2]["custom_postex_booking_doubt"], 1)
+		self.assertEqual(out["doubt"], 1)
+		self.assertNotIn("custom_postex_tracking_number", db.set_value.call_args.args[2])
+		self.assertEqual(log.call_args.args[3], "Unconfirmed")
+
+
 class TestStaleReview(unittest.TestCase):
 	def test_clear_review_clears_the_review_field(self):
 		db = MagicMock()

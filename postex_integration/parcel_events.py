@@ -126,6 +126,37 @@ class Event:
 		self.save('Historical' if self.historical else 'Posted')
 
 
+def record_tracking_evidence(config, guard, order, row, event, *, invoice=None, fee_entry=None):
+	"""Attach an already posted or covered event to existing tracking history.
+
+	This is derived evidence only: ``tracking_history.record_settlement`` returns
+	None for a legacy parcel without a tracking record (never inventing one) and
+	creates no accounting document. The caller owns the transaction so history
+	rolls back with the posting if this raises.
+	"""
+	from . import tracking_history
+
+	row = row if hasattr(row, "get") else {}
+	order = order if hasattr(order, "get") else {}
+	proof = getattr(guard, "proof", None) or {}
+	record = getattr(guard, "record", None) or {}
+	tracking = getattr(guard, "tracking", None) or row.get("tracking")
+	if not tracking:
+		return None
+	return tracking_history.record_settlement(
+		config,
+		tracking,
+		sales_order=proof.get("sales_order") or order.get("name") or record.get("sales_order") or None,
+		settlement_record=getattr(guard, "name", None) or record.get("name"),
+		event=event,
+		collection=row.get("cod") if event in ("Delivery", "Replacement") else 0,
+		fee=row.get("fee"),
+		tax=row.get("gst"),
+		invoice=invoice or proof.get("invoice") or order.get("custom_postex_sales_invoice") or None,
+		fee_entry=fee_entry,
+	)
+
+
 @contextmanager
 def posting(config, order, row, event, source):
 	"""Automatic paths must roll back on every exception, including failed read-back."""

@@ -481,7 +481,7 @@ class TestPollingSafety(unittest.TestCase):
 			settlement, "PostExClient", return_value=client
 		), patch.object(settlement, "field_exists", return_value=False), patch.object(
 			settlement, "tracking_conflict", return_value=None
-		), patch("postex_integration.parcel_events.posting", return_value=self.guard), (
+		), patch("postex_integration.parcel_events.posting", return_value=self.guard), patch("postex_integration.parcel_events.record_tracking_evidence", return_value=None), (
 			patch.object(settlement, "settle_order", side_effect=settle_behavior)
 			if settle_behavior else patch.object(settlement, "settle_order", return_value=invoice_doc)
 		) as settle, patch.object(
@@ -558,7 +558,7 @@ class TestPollingSafety(unittest.TestCase):
 			settlement, "PostExClient", return_value=client
 		), patch.object(settlement, "field_exists", return_value=False), patch.object(
 			settlement, "tracking_conflict", return_value=None
-		), patch("postex_integration.parcel_events.posting", return_value=guard), patch.object(
+		), patch("postex_integration.parcel_events.posting", return_value=guard), patch("postex_integration.parcel_events.record_tracking_evidence", return_value=None), patch.object(
 			settlement, "settle_order", side_effect=error
 		), patch.object(
 			settlement, "bump_failures"
@@ -591,7 +591,7 @@ class TestPollingSafety(unittest.TestCase):
 			settlement, "PostExClient", return_value=client
 		), patch.object(settlement, "field_exists", return_value=False), patch.object(
 			settlement, "tracking_conflict", return_value=None
-		), patch("postex_integration.parcel_events.posting", return_value=guard), patch.object(
+		), patch("postex_integration.parcel_events.posting", return_value=guard), patch("postex_integration.parcel_events.record_tracking_evidence", return_value=None), patch.object(
 			settlement, "settle_order", return_value=invoice_doc
 		) as settle, patch.object(
 			settlement, "bump_failures"

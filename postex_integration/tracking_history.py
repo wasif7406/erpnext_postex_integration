@@ -65,6 +65,7 @@ MONEY_FIELDS = (
 LINK_FIELDS = ("sales_invoice", "fee_entry", "settlement_record", "booking_log")
 TEXT_FIELDS = ("collection_evidence", "cost_evidence")
 REASON_FIELDS = ("replacement_reason", "rebooking_reason", "cancellation_reason")
+REPLACEABLE_LIFECYCLES = ("Cancelled", "Superseded")
 IMMUTABLE_FIELDS = (
 	"sales_order",
 	"source_sales_order",
@@ -130,7 +131,7 @@ def record_booking(
 	) != number:
 		# The caller writes the new tracking immediately after this call.  A
 		# different old number must already be in history; never silently drop it.
-		_assert_previous_is_cancelled(config, so_name, number)
+		_assert_previous_is_replaceable(config, so_name, number)
 
 	if replaces_tracking:
 		previous = _tracking(replaces_tracking)
@@ -144,6 +145,11 @@ def record_booking(
 		if _text(prior.get("sales_order")) != so_name:
 			raise TrackingHistoryError(
 				f"Previous tracking {previous} belongs to Sales Order {prior.get('sales_order')}, not {so_name}."
+			)
+		if _text(prior.get("lifecycle")) not in REPLACEABLE_LIFECYCLES:
+			raise TrackingHistoryError(
+				f"Previous tracking {previous} is {prior.get('lifecycle') or 'Unknown'}; "
+				"only a cancelled or superseded tracking can be replaced."
 			)
 		role, replaces = "Rebooking", previous
 		reason, rebooking_reason = _text(sales_order.get("custom_postex_replacement_reason")), _text(
@@ -168,6 +174,119 @@ def record_booking(
 	return _insert(key, number, account, company, values)
 
 
+def record_adoption(
+	config,
+	sales_order,
+	tracking,
+	*,
+	reference_number=None,
+	source="sync",
+	lifecycle="Booked",
+	expected_collection=None,
+):
+	"""Record a feed or manual adoption of the order's current tracking.
+
+	The identifier is added once, with the first expected collection where
+	available.  An existing record for this same Sales Order is accepted only
+	while it is still attached to the order: a cancelled/superseded number is
+	never revived, and a finished number cannot be reattached after it was
+	removed.  An identifier owned by another order is always refused.
+	"""
+	account, company, so_name = _identity(config, sales_order)
+	assert_authorized(config, so_name)
+	number = _tracking(tracking)
+	if not number:
+		raise TrackingHistoryError("A tracking number is required.")
+	key = key_for(config, number)
+	record = _load(key)
+	current = _tracking(sales_order.get("custom_postex_tracking_number"))
+	if current and current != number:
+		raise TrackingHistoryError(
+			f"Sales Order {so_name} currently carries tracking {current}; use record_switch to preserve it before adopting {number}."
+		)
+	if record:
+		_assert_owner(record, so_name)
+		state = _text(record.get("lifecycle")) or "Unknown"
+		if state in REPLACEABLE_LIFECYCLES:
+			# Repeating a terminal cancellation is idempotent while the order
+			# still carries that exact identifier.  Any attempt to reactivate
+			# it, or adopt it after the order field was cleared, is refused.
+			if state == "Cancelled" and current == number and lifecycle == "Cancelled":
+				return key
+			raise TrackingHistoryError(
+				f"Tracking {number} is {state} in history; a cancelled or superseded identifier cannot be adopted again. "
+				"Use a new booking or a separate replacement order."
+			)
+		if current != number and state != "Booked":
+			raise TrackingHistoryError(
+				f"Tracking {number} is already recorded for Sales Order {so_name} as {state}; "
+				"a finished tracking number cannot be reattached. Review the booking history."
+			)
+		if lifecycle != state:
+			# Advance the lifecycle only; the first origin/reference are immutable
+			# evidence of how the identifier entered tracking history.
+			return record_booking(
+				config,
+				sales_order,
+				number,
+				source=None,
+				lifecycle=lifecycle,
+			)
+		return key
+	return record_booking(
+		config,
+		sales_order,
+		number,
+		reference_number=reference_number,
+		source=source,
+		lifecycle=lifecycle,
+		expected_collection=expected_collection,
+	)
+
+
+def _plan_previous_superseded(
+	previous, old, old_key, so_name, number, source, reference_number
+):
+	"""Preflight preserving the old identifier before the new one is written."""
+	note = f"Courier feed replaced tracking {previous} with {number}"
+	if not old:
+		return (
+			"insert",
+			old_key,
+			{
+				"lifecycle": "Superseded",
+				"role": "Initial",
+				"origin": source or "sync",
+				"reference_number": _text(reference_number),
+				"sales_order": so_name,
+				"cost_evidence": note,
+			},
+		)
+	_assert_owner(old, so_name)
+	state = _text(old.get("lifecycle")) or "Unknown"
+	if state in REPLACEABLE_LIFECYCLES:
+		return "keep", old_key, None
+	if state not in ("Booked", "Unknown"):
+		raise TrackingHistoryError(
+			f"Tracking {previous} is {state}; a delivered or returned tracking number "
+			"cannot be silently replaced by the feed. Review the parcel history first."
+		)
+	return (
+		"update",
+		old_key,
+		_planned_updates(old, {"lifecycle": "Superseded", "cost_evidence": note}),
+	)
+
+
+def _apply_previous_plan(plan, previous, account, company, old):
+	kind, old_key, updates = plan
+	if kind == "insert":
+		_insert(old_key, previous, account, company, updates)
+	elif kind == "update":
+		_write(old_key, updates, old)
+	return old_key
+
+
 def record_switch(
 	config,
 	sales_order,
@@ -177,12 +296,14 @@ def record_switch(
 	reference_number=None,
 	source="sync",
 	lifecycle="Booked",
+	expected_collection=None,
 ):
 	"""Preserve an old identifier when PostEx itself reports a different one.
 
-	This is the sync path, not an automatic rebooking request: the old record is
-	retained as Superseded (or already Cancelled), and the new one explicitly
-	replaces it.  No amount or replacement reason is inferred.
+	The previous number is retained as Superseded (or left Cancelled), and the
+	new number explicitly replaces it.  A target that already exists is accepted
+	only as the exact same switch being replayed (same owner and previous link);
+	a cancelled/superseded or unrelated identifier is never adopted again.
 	"""
 	account, company, so_name = _identity(config, sales_order)
 	assert_authorized(config, so_name)
@@ -191,31 +312,67 @@ def record_switch(
 	if not number:
 		raise TrackingHistoryError("A tracking number is required.")
 	if not previous or previous == number:
-		return record_booking(
-			config, sales_order, number, reference_number=reference_number,
-			source=source, lifecycle=lifecycle,
+		return record_adoption(
+			config,
+			sales_order,
+			number,
+			reference_number=reference_number,
+			source=source,
+			lifecycle=lifecycle,
+			expected_collection=expected_collection,
 		)
+
 	old_key = key_for(config, previous)
 	old = _load(old_key)
-	if not old:
-		record_booking(
-			config, sales_order, previous, reference_number=reference_number,
-			source=source, lifecycle="Unknown",
+	new_key = key_for(config, number)
+	existing = _load(new_key)
+	if existing:
+		_assert_owner(existing, so_name)
+		state = _text(existing.get("lifecycle")) or "Unknown"
+		if state in REPLACEABLE_LIFECYCLES:
+			raise TrackingHistoryError(
+				f"Tracking {number} is {state} in history; a cancelled or superseded identifier cannot replace {previous}."
+			)
+		if (
+			_text(existing.get("replaces_tracking")) != previous
+			or state not in ("Booked", "Delivered", "Returned")
+		):
+			raise TrackingHistoryError(
+				f"Tracking {number} is already recorded for Sales Order {so_name} "
+				"without being the same tracking switch. Review the booking history instead of reusing it."
+			)
+		plan = _plan_previous_superseded(
+			previous, old, old_key, so_name, number, source, reference_number
 		)
-		old = _load(old_key)
-	if old and old.get("lifecycle") != "Superseded" and old.get("lifecycle") != "Cancelled":
-		_assert_owner(old, so_name)
-		updates = _planned_updates(
-			old,
-			{
-				"lifecycle": "Superseded",
-				"cost_evidence": f"Courier feed replaced tracking {previous} with {number}",
-			},
+		_apply_previous_plan(plan, previous, account, company, old)
+		return new_key
+
+	# The order's latest history entry may only be the current previous number
+	# (which this switch supersedes).  Another live/terminal entry would make
+	# the switch ambiguous and must fail before any history write.
+	latest = _latest_record(config, so_name, exclude=number)
+	if latest and _tracking(latest.get("tracking")) != previous and _text(
+		latest.get("lifecycle")
+	) not in REPLACEABLE_LIFECYCLES:
+		raise TrackingHistoryError(
+			f"Sales Order {so_name} still has tracking {latest.get('tracking')} "
+			f"in state {latest.get('lifecycle')}; review before switching to {number}."
 		)
-		_write(old_key, updates, old)
+	plan = _plan_previous_superseded(
+		previous, old, old_key, so_name, number, source, reference_number
+	)
+	# _plan_previous_superseded has already validated ownership and lifecycle.
+	# A key/DB conflict on the new record still belongs to the caller's transaction.
+	_apply_previous_plan(plan, previous, account, company, old)
 	return record_booking(
-		config, sales_order, number, reference_number=reference_number,
-		source=source, lifecycle=lifecycle, replaces_tracking=previous,
+		config,
+		sales_order,
+		number,
+		reference_number=reference_number,
+		source=source,
+		lifecycle=lifecycle,
+		replaces_tracking=previous,
+		expected_collection=expected_collection,
 	)
 
 
@@ -484,7 +641,7 @@ def _relationship(config, sales_order, tracking, allow_active=False):
 
 	prior = _latest_record(config, so_name, exclude=tracking)
 	if prior:
-		if not allow_active and prior.get("lifecycle") != "Cancelled":
+		if not allow_active and prior.get("lifecycle") not in REPLACEABLE_LIFECYCLES:
 			raise TrackingHistoryError(
 				f"Sales Order {so_name} already has tracking {prior.get('tracking')} "
 				f"in state {prior.get('lifecycle')}; use a new replacement order to book another parcel."
@@ -498,9 +655,9 @@ def _relationship(config, sales_order, tracking, allow_active=False):
 	return "Initial", "", reason, ""
 
 
-def _assert_previous_is_cancelled(config, sales_order, current_tracking):
+def _assert_previous_is_replaceable(config, sales_order, current_tracking):
 	record = _latest_record(config, sales_order, exclude=current_tracking)
-	if record and record.get("lifecycle") != "Cancelled":
+	if record and record.get("lifecycle") not in REPLACEABLE_LIFECYCLES:
 		raise TrackingHistoryError(
 			f"Sales Order {sales_order} still has tracking {record.get('tracking')} "
 			f"in state {record.get('lifecycle')}; it cannot be replaced implicitly."

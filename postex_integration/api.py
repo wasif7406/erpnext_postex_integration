@@ -220,9 +220,18 @@ def link_booking(sales_order, tracking, account=None):
 		)
 
 	result = {"tracking_filled": 0, "status_set": 0, "courier_filled": 0, "unchanged": 0}
-	written = _write_payload(account_doc, frappe._dict(so.as_dict()), payload, "", result)
+	written = _write_payload(
+		account_doc, frappe._dict(so.as_dict()), payload, "", result, source="manual"
+	)
 	if written is None:
-		frappe.throw(_("That tracking number already belongs to another Sales Order."))
+		errors = [
+			row.get("error")
+			for row in (result.get("failures") or [])
+			if row.get("error")
+		]
+		frappe.throw(
+			_(errors[-1] if errors else "That tracking number already belongs to another Sales Order.")
+		)
 
 	if not so.get("custom_postex_account"):
 		frappe.db.set_value("Sales Order", so.name, "custom_postex_account", account_doc.name)

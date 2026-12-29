@@ -514,7 +514,7 @@ def _sync_one(account, client, ref_map, result, order, looked_up, unmatched) -> 
 	return "failed" if (track_failed or written is None) else "ok"
 
 
-def _write_payload(account, order, payload, tracking, result):
+def _write_payload(account, order, payload, tracking, result, source="sync"):
 	"""Apply one PostEx payload to one Sales Order.
 
 	Returns the stored tracking number, or **None** when the payload belongs to
@@ -530,6 +530,10 @@ def _write_payload(account, order, payload, tracking, result):
 		return tracking
 
 	new_tracking = (payload.get("trackingNumber") or "").strip()
+	mapped = (
+		map_status(payload.get("transactionStatus"), payload.get("transactionStatusHistory"))
+		or "Unknown"
+	)
 	if new_tracking and new_tracking != tracking:
 		clash = frappe.db.get_value(
 			"Sales Order",
@@ -549,22 +553,68 @@ def _write_payload(account, order, payload, tracking, result):
 				new_tracking,
 			)
 			return None
-		values["custom_postex_tracking_number"] = new_tracking
-		tracking = new_tracking
-		result["tracking_filled"] += 1
-		if cint(order.get("custom_postex_booking_doubt")):
-			# The booking existed after all: the poll just resolved the doubt.
-			values["custom_postex_booking_doubt"] = 0
-			result["booking_recovered"] = result.get("booking_recovered", 0) + 1
+	if new_tracking:
+		from . import tracking_history
+
+		reference = (
+			order.get("shopify_order_number")
+			or order.get("po_no")
+			or order.get("name")
+		)
+		if mapped in ("Delivered", "Returned"):
+			history_state = mapped
+		elif mapped in ("Cancelled", "Expired"):
+			history_state = "Cancelled"
+		else:
+			history_state = "Booked"
+		try:
+			if tracking and new_tracking != tracking:
+				# The feed moved an existing order to another parcel. Preserve
+				# the previous identifier before the Sales Order loses it.
+				tracking_history.record_switch(
+					account,
+					order,
+					tracking,
+					new_tracking,
+					reference_number=reference,
+					source=source,
+					lifecycle=history_state,
+					expected_collection=payload.get("invoicePayment"),
+				)
+			else:
+				# Initial adoption, manual link, or a normal refresh of the
+				# current identifier. The history store refuses stale, cancelled
+				# and reused identifiers before any Sales Order field changes.
+				tracking_history.record_adoption(
+					account,
+					order,
+					new_tracking,
+					reference_number=reference,
+					source=source,
+					lifecycle=history_state,
+					expected_collection=payload.get("invoicePayment"),
+				)
+		except (tracking_history.TrackingHistoryError, frappe.PermissionError) as exc:
+			_record_failure(
+				result,
+				order.get("name"),
+				"sync",
+				f"tracking history refused {new_tracking}: {exc}",
+				new_tracking,
+			)
+			return None
+		if new_tracking != tracking:
+			values["custom_postex_tracking_number"] = new_tracking
+			tracking = new_tracking
+			result["tracking_filled"] += 1
+			if cint(order.get("custom_postex_booking_doubt")):
+				# The booking existed after all: the poll just resolved the doubt.
+				values["custom_postex_booking_doubt"] = 0
+				result["booking_recovered"] = result.get("booking_recovered", 0) + 1
 
 	if (order.get("custom_courier") or "") != POSTEX_COURIER:
 		values["custom_courier"] = POSTEX_COURIER
 		result["courier_filled"] += 1
-
-	mapped = (
-		map_status(payload.get("transactionStatus"), payload.get("transactionStatusHistory"))
-		or "Unknown"
-	)
 
 	# The delivery date is what the invoice is posted on, so it must be captured
 	# the moment the parcel is reported delivered (once — a later poll or a

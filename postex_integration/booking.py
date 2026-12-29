@@ -157,8 +157,10 @@ def _book_order(so, account, source, result) -> dict:
 
 	clash = _tracking_owner(account_doc, tracking, so.name)
 	if clash:
-		_log(so, account_doc.name, reference, "Failed", payload, dist, f"tracking already used by {clash}", source)
-		return _fail(so, result, f"tracking {tracking} is already used by {clash}", source)
+		return _park_tracking_conflict(
+			so, account_doc, reference, source, result,
+			tracking=tracking, clash=clash, payload=payload, response=dist,
+		)
 
 	status = map_status(dist.get("transactionStatus")) or "Booked"
 	return _confirm_booking(
@@ -193,20 +195,18 @@ def _handle_post_failure(so, account_doc, client, payload, reference, exc, sourc
 
 	if found:
 		tracking = (found.get("trackingNumber") or "").strip()
+		if not tracking:
+			_log(so, account_doc.name, reference, "Unconfirmed", payload, found, str(exc), source)
+			return _park_in_doubt(so, account_doc, reference, source, result)
 		clash = _tracking_owner(account_doc, tracking, so.name)
 		if clash:
-			# The reference already belongs to another order: never take it over.
-			_log(
-				so,
-				account_doc.name,
-				reference,
-				"Failed",
-				payload,
-				found,
-				f"tracking already used by {clash}",
-				source,
+			# The reference already belongs to another order: never take it
+			# over, and never send the request again (PostEx may have accepted
+			# this one). Park it for a human, like any other unconfirmed booking.
+			return _park_tracking_conflict(
+				so, account_doc, reference, source, result,
+				tracking=tracking, clash=clash, payload=payload, response=found,
 			)
-			return _fail(so, result, f"tracking {tracking} is already used by {clash}", source)
 
 		status = map_status(found.get("transactionStatus")) or "Booked"
 		return _confirm_booking(
@@ -258,6 +258,39 @@ def _park_in_doubt(so, account_doc, reference, source, result) -> dict:
 	).format(reference)
 	result.update({"error": message, "doubt": 1, "reference": reference})
 	return result
+
+
+def _park_tracking_conflict(
+	so, account_doc, reference, source, result,
+	*, tracking, clash, payload=None, response=None,
+) -> dict:
+	"""PostEx answered with a tracking number another order already owns.
+
+	Whether this came from a normal response or from the reconciliation lookup
+	after an ambiguous POST, the parcel must not be adopted and the request must
+	not be sent again: PostEx may hold a booking for our reference. Park it with
+	the same doubt flag every other unconfirmed attempt uses, so sweeps and
+	auto-booking skip it until a human resolves it.
+	"""
+	_log(
+		so,
+		account_doc.name,
+		reference,
+		"Unconfirmed",
+		payload,
+		response,
+		f"tracking {tracking} already used by {clash}; booking not confirmed",
+		source,
+		tracking=tracking,
+	)
+	out = _park_in_doubt(so, account_doc, reference, source, result)
+	out["tracking"] = tracking
+	out["error"] = (
+		f"PostEx returned tracking {tracking}, but it is already used by {clash}. "
+		"The booking was not adopted and will NOT be retried automatically. "
+		"Check this reference at PostEx, resolve the other order if needed, then clear the booking doubt."
+	)
+	return out
 
 
 def _find_existing_booking(client, account_doc, reference):
